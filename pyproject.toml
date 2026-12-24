@@ -1,0 +1,28 @@
+[project]
+name = "voice-pc-controller"
+version = "0.1.0"
+description = "Local Ollama chat interface with a touch-friendly floating overlay connected to windows-mcp."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "mcp>=1.0.0",
+    "ollama>=0.4.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[project.scripts]
+voice-pc-controller = "voice_pc_controller.__main__:main"
+
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
