@@ -62,7 +62,7 @@ class AppConfig:
         if not cfg_path.exists():
             return cls()
         try:
-            raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+            raw = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
         except (OSError, json.JSONDecodeError):
             return cls()
         if not isinstance(raw, dict):

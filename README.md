@@ -42,16 +42,14 @@ git submodule update --init --recursive
 
 ## Quick Install & Run on Windows 10 / 11
 
-After cloning with `--recurse-submodules`, run the Windows installer script in PowerShell. It automatically installs `uv`, Python 3.14, all dependencies for both this app and `windows-mcp`, checks/installs Ollama, and pulls a default tool-calling model (`qwen3:8b`):
+After cloning with `--recurse-submodules`, run the Windows installer script in PowerShell. It automatically installs `uv`, Python 3.14, and all dependencies for both this app and `windows-mcp`, then lists your locally installed Ollama models and lets you choose which one to use (if no models are installed yet, it prompts you to download one and re-run):
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\install_windows.ps1
 ```
 
-Optional flags:
-- Choose a different Ollama model: `.\install_windows.ps1 -Model llama3.1:8b`
-- Add a clickable Desktop shortcut: `.\install_windows.ps1 -CreateDesktopShortcut`
-- Skip pulling a model: `.\install_windows.ps1 -SkipModelPull`
+Optional flag:
+- Add a clickable Desktop shortcut: `powershell -ExecutionPolicy Bypass -File .\install_windows.ps1 -CreateDesktopShortcut`
 
 Then launch the app:
 
