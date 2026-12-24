@@ -1,0 +1,4 @@
+[submodule "windows-mcp"]
+	path = windows-mcp
+	url = https://github.com/cursortouch/windows-mcp.git
+	branch = main
