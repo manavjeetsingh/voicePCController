@@ -361,8 +361,8 @@ class ControllerApp:
         ).pack(side=tk.RIGHT)
 
         # Chat log area
-        chat_frame = tk.Frame(self.root, bg=BG_DARK, padx=14, pady=(0, 8))
-        chat_frame.pack(fill=tk.BOTH, expand=True)
+        chat_frame = tk.Frame(self.root, bg=BG_DARK)
+        chat_frame.pack(fill=tk.BOTH, expand=True, padx=14, pady=(0, 8))
 
         self._chat_log = scrolledtext.ScrolledText(
             chat_frame,
