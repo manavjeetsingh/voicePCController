@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import shutil
 import threading
 from collections.abc import Callable
@@ -16,6 +17,7 @@ from voice_pc_controller.config import AppConfig
 EventCallback = Callable[[str, dict[str, Any]], None]
 
 MAX_TOOL_OUTPUT_CHARS = 24000
+_THINK_TAG_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL | re.IGNORECASE)
 
 
 def find_uv_executable() -> str | None:
@@ -46,6 +48,30 @@ def build_windows_mcp_server_args(config: AppConfig) -> list[str]:
     if tools_csv:
         args.extend(["--tools", tools_csv])
     return args
+
+
+def shorten_thinking_text(thinking: str, max_chars: int = 120) -> str:
+    """Collapse multi-line thinking text into a compact single-line preview."""
+    collapsed = " ".join(thinking.split())
+    if not collapsed:
+        return ""
+    if len(collapsed) <= max_chars:
+        return collapsed
+    return collapsed[: max_chars - 1].rstrip() + "…"
+
+
+def split_inline_think_tags(content: str, thinking: str = "") -> tuple[str, str]:
+    """Extract `<think>...</think>` tags from content if thinking wasn't provided separately."""
+    if thinking.strip() or "<think>" not in content.lower():
+        return content, thinking
+
+    matches = _THINK_TAG_RE.findall(content)
+    if not matches:
+        return content, thinking
+
+    extracted = "\n".join(m.strip() for m in matches if m.strip())
+    cleaned = _THINK_TAG_RE.sub("", content).strip()
+    return cleaned, extracted
 
 
 def mcp_tools_to_ollama(mcp_tools: list[Any]) -> list[dict[str, Any]]:
@@ -156,7 +182,7 @@ def extract_ollama_model_names(response: Any) -> list[str]:
 
 
 def _extract_message_fields(response: Any) -> tuple[str, str, list[dict[str, Any]]]:
-    """Extract (content, thinking, serialized_tool_calls) from an Ollama chat response."""
+    """Extract (content, thinking, serialized_tool_calls) from an Ollama chat chunk/response."""
     msg = getattr(response, "message", None)
     if msg is None and isinstance(response, dict):
         msg = response.get("message", {})
@@ -188,6 +214,14 @@ def _extract_message_fields(response: Any) -> tuple[str, str, list[dict[str, Any
                 }
             )
     return content, thinking, tool_calls
+
+
+def _is_unsupported_think_error(exc: Exception) -> bool:
+    """Detect whether an Ollama error indicates `think` is unsupported by the model or SDK."""
+    if isinstance(exc, TypeError) and "think" in str(exc):
+        return True
+    msg = str(exc).lower()
+    return "does not support thinking" in msg or ("think" in msg and "unsupported" in msg)
 
 
 class OllamaMCPBridge:
@@ -329,6 +363,100 @@ class OllamaMCPBridge:
         self._ollama_tools = []
         self._emit("status", state="disconnected", message="Disconnected from windows-mcp")
 
+    async def _call_ollama_turn(
+        self,
+        chat_client: Any,
+    ) -> tuple[str, str, list[dict[str, Any]]]:
+        """Run one Ollama chat turn (streaming when supported) and emit live thinking events."""
+        kwargs: dict[str, Any] = {
+            "model": self.config.model,
+            "messages": self._messages,
+            "tools": self._ollama_tools,
+            "options": {"num_ctx": int(self.config.num_ctx)},
+            "think": bool(self.config.thinking_enabled),
+            "stream": True,
+        }
+
+        async def _invoke(call_kwargs: dict[str, Any]) -> tuple[str, str, list[dict[str, Any]]]:
+            response = await chat_client.chat(**call_kwargs)
+            if hasattr(response, "__aiter__"):
+                content_parts: list[str] = []
+                thinking_parts: list[str] = []
+                tool_calls: list[dict[str, Any]] = []
+                thinking_started = False
+                thinking_finalized = False
+
+                async for chunk in response:
+                    c_delta, t_delta, calls = _extract_message_fields(chunk)
+                    if t_delta:
+                        thinking_parts.append(t_delta)
+                        if not thinking_started:
+                            thinking_started = True
+                            self._emit("thinking_start")
+                        self._emit("thinking_delta", delta=t_delta)
+                    if c_delta:
+                        if thinking_started and not thinking_finalized:
+                            thinking_finalized = True
+                            full_think = "".join(thinking_parts).strip()
+                            self._emit(
+                                "thinking_done",
+                                full=full_think,
+                                short=shorten_thinking_text(full_think),
+                            )
+                        content_parts.append(c_delta)
+                    if calls:
+                        if thinking_started and not thinking_finalized:
+                            thinking_finalized = True
+                            full_think = "".join(thinking_parts).strip()
+                            self._emit(
+                                "thinking_done",
+                                full=full_think,
+                                short=shorten_thinking_text(full_think),
+                            )
+                        tool_calls.extend(calls)
+
+                full_content = "".join(content_parts)
+                full_thinking = "".join(thinking_parts)
+                if thinking_started and not thinking_finalized:
+                    full_think = full_thinking.strip()
+                    self._emit(
+                        "thinking_done",
+                        full=full_think,
+                        short=shorten_thinking_text(full_think),
+                    )
+                full_content, full_thinking = split_inline_think_tags(full_content, full_thinking)
+                if not thinking_started and full_thinking.strip():
+                    self._emit("thinking_start")
+                    self._emit("thinking_delta", delta=full_thinking.strip())
+                    self._emit(
+                        "thinking_done",
+                        full=full_thinking.strip(),
+                        short=shorten_thinking_text(full_thinking.strip()),
+                    )
+                return full_content, full_thinking, tool_calls
+
+            # Non-streaming response fallback (e.g., custom/mocked clients)
+            content, thinking, tool_calls = _extract_message_fields(response)
+            content, thinking = split_inline_think_tags(content, thinking)
+            if thinking.strip():
+                self._emit("thinking_start")
+                self._emit("thinking_delta", delta=thinking.strip())
+                self._emit(
+                    "thinking_done",
+                    full=thinking.strip(),
+                    short=shorten_thinking_text(thinking.strip()),
+                )
+            return content, thinking, tool_calls
+
+        try:
+            return await _invoke(kwargs)
+        except Exception as exc:
+            if _is_unsupported_think_error(exc):
+                fallback_kwargs = dict(kwargs)
+                fallback_kwargs.pop("think", None)
+                return await _invoke(fallback_kwargs)
+            raise
+
     async def send_prompt(
         self,
         user_text: str,
@@ -353,13 +481,7 @@ class OllamaMCPBridge:
 
         try:
             for step in range(1, max(1, self.config.max_tool_steps) + 1):
-                response = await chat_client.chat(
-                    model=self.config.model,
-                    messages=self._messages,
-                    tools=self._ollama_tools,
-                    options={"num_ctx": int(self.config.num_ctx)},
-                )
-                content, thinking, tool_calls = _extract_message_fields(response)
+                content, thinking, tool_calls = await self._call_ollama_turn(chat_client)
 
                 assistant_msg: dict[str, Any] = {
                     "role": "assistant",

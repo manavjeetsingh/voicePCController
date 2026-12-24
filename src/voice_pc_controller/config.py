@@ -46,6 +46,7 @@ class AppConfig:
     windows_mcp_dir: str = ""
     enabled_tools: str = DEFAULT_ENABLED_TOOLS
     auto_minimize_on_run: bool = False
+    thinking_enabled: bool = True
     system_prompt: str = DEFAULT_SYSTEM_PROMPT
     overlay_x: int | None = None
     overlay_y: int | None = None

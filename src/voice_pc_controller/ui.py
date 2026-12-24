@@ -116,7 +116,8 @@ class SettingsDialog(tk.Toplevel):
 
         self._prompt_text = scrolledtext.ScrolledText(
             container,
-            height=6,
+            width=1,
+            height=5,
             wrap=tk.WORD,
             bg=BG_PANEL,
             fg=FG_PRIMARY,
@@ -188,6 +189,7 @@ class SettingsDialog(tk.Toplevel):
             windows_mcp_dir=self._vars["windows_mcp_dir"].get().strip(),
             enabled_tools=self._vars["enabled_tools"].get().strip(),
             auto_minimize_on_run=self._config.auto_minimize_on_run,
+            thinking_enabled=self._config.thinking_enabled,
             system_prompt=self._prompt_text.get("1.0", tk.END).strip(),
             overlay_x=self._config.overlay_x,
             overlay_y=self._config.overlay_y,
@@ -197,18 +199,24 @@ class SettingsDialog(tk.Toplevel):
 
 
 class ControllerApp:
-    """Main Tkinter desktop window with chat interface and floating touch overlay."""
+    """Main Tkinter desktop window split into two resizable halves + touch overlay."""
 
     def __init__(self, config: AppConfig | None = None) -> None:
         self.config = config or AppConfig.load()
         self._is_working = False
+        self._split_ratio = 0.5
+        self._last_paned_height = 0
+        self._dragging_sash = False
+        self._think_counter = 0
+        self._active_think_tag: str | None = None
+        self._think_blocks: dict[str, dict[str, Any]] = {}
         self._font_family = "Segoe UI" if sys.platform == "win32" else "Helvetica"
         self._mono_family = "Consolas" if sys.platform == "win32" else "Menlo"
 
         self.root = tk.Tk()
-        self.root.title("Local LLM PC Controller (Ollama + Windows-MCP)")
-        self.root.geometry("860x660")
-        self.root.minsize(640, 480)
+        self.root.title("Local LLM PC Controller")
+        self.root.geometry("760x640")
+        self.root.minsize(420, 360)
         self.root.configure(bg=BG_DARK)
 
         self._configure_ttk_styles()
@@ -227,8 +235,9 @@ class ControllerApp:
         self.root.bind("<Unmap>", self._on_main_unmap)
 
         self._append_system(
-            "Ready. Type a request below to control Windows with your local Ollama model. "
-            "Tap the floating AI button anytime to return when this window is minimized."
+            "Ready. Type in the lower box to control Windows with your local Ollama model. "
+            "Drag the divider between the two halves to resize them, or tap the floating AI button "
+            "anytime to return when minimized."
         )
         self.runtime.refresh_models()
         self.runtime.connect()
@@ -249,41 +258,40 @@ class ControllerApp:
         )
 
     def _build_ui(self) -> None:
-        # Top header bar
-        header = tk.Frame(self.root, bg=BG_PANEL, padx=14, pady=10)
-        header.pack(fill=tk.X)
+        # Grid layout on root guarantees header, toolbar, and split panes never clip
+        self.root.columnconfigure(0, weight=1)
+        self.root.rowconfigure(0, weight=0)  # Top header
+        self.root.rowconfigure(1, weight=0)  # Model toolbar
+        self.root.rowconfigure(2, weight=1)  # 50/50 split PanedWindow (responses / input)
 
-        title_frame = tk.Frame(header, bg=BG_PANEL)
-        title_frame.pack(side=tk.LEFT, fill=tk.Y)
-
-        tk.Label(
-            title_frame,
-            text="Local LLM PC Controller",
-            bg=BG_PANEL,
-            fg=FG_PRIMARY,
-            font=(self._font_family, 13, "bold"),
-        ).pack(side=tk.LEFT)
+        # Row 0: Compact header bar
+        header = tk.Frame(self.root, bg=BG_PANEL, padx=10, pady=7)
+        header.grid(row=0, column=0, sticky="ew")
+        header.columnconfigure(0, weight=1)
 
         self._status_dot = tk.Label(
-            title_frame,
-            text="  ● Disconnected",
+            header,
+            text="● Disconnected",
             bg=BG_PANEL,
             fg=FG_MUTED,
+            anchor="w",
             font=(self._font_family, 10, "bold"),
         )
-        self._status_dot.pack(side=tk.LEFT, padx=(10, 0))
+        self._status_dot.grid(row=0, column=0, sticky="w")
 
         header_btns = tk.Frame(header, bg=BG_PANEL)
-        header_btns.pack(side=tk.RIGHT)
+        header_btns.grid(row=0, column=1, sticky="e")
 
         self._make_button(
             header_btns,
-            "Minimize to Overlay",
-            self.minimize_to_overlay,
-            bg=ACCENT,
-            hover=ACCENT_HOVER,
-            bold=True,
-        ).pack(side=tk.RIGHT, padx=(8, 0))
+            "Reconnect",
+            self._reconnect_mcp,
+            bg=BORDER_SUBTLE,
+            hover="#475569",
+            padx=9,
+            pady=4,
+            font_size=9,
+        ).pack(side=tk.LEFT, padx=(0, 6))
 
         self._make_button(
             header_btns,
@@ -291,37 +299,45 @@ class ControllerApp:
             self._open_settings,
             bg=BORDER_SUBTLE,
             hover="#475569",
-        ).pack(side=tk.RIGHT, padx=(8, 0))
+            padx=9,
+            pady=4,
+            font_size=9,
+        ).pack(side=tk.LEFT, padx=(0, 6))
 
         self._make_button(
             header_btns,
-            "Reconnect MCP",
-            self._reconnect_mcp,
-            bg=BORDER_SUBTLE,
-            hover="#475569",
-        ).pack(side=tk.RIGHT)
+            "Overlay",
+            self.minimize_to_overlay,
+            bg=ACCENT,
+            hover=ACCENT_HOVER,
+            bold=True,
+            padx=11,
+            pady=4,
+            font_size=9,
+        ).pack(side=tk.LEFT)
 
-        # Toolbar row (model selector + toggles)
-        toolbar = tk.Frame(self.root, bg=BG_DARK, padx=14, pady=8)
-        toolbar.pack(fill=tk.X)
+        # Row 1: Compact model & option bar
+        toolbar = tk.Frame(self.root, bg=BG_DARK, padx=10, pady=6)
+        toolbar.grid(row=1, column=0, sticky="ew")
+        toolbar.columnconfigure(1, weight=1)
 
         tk.Label(
             toolbar,
-            text="Ollama Model:",
+            text="Model:",
             bg=BG_DARK,
             fg=FG_MUTED,
-            font=(self._font_family, 10),
-        ).pack(side=tk.LEFT)
+            font=(self._font_family, 9),
+        ).grid(row=0, column=0, sticky="w", padx=(0, 6))
 
         self._model_var = tk.StringVar(value=self.config.model)
         self._model_combo = ttk.Combobox(
             toolbar,
             textvariable=self._model_var,
             values=[self.config.model],
-            width=24,
-            font=(self._font_family, 10),
+            width=16,
+            font=(self._font_family, 9),
         )
-        self._model_combo.pack(side=tk.LEFT, padx=(8, 6))
+        self._model_combo.grid(row=0, column=1, sticky="ew", padx=(0, 6))
         self._model_combo.bind("<<ComboboxSelected>>", self._on_model_changed)
         self._model_combo.bind("<FocusOut>", self._on_model_changed)
 
@@ -331,14 +347,30 @@ class ControllerApp:
             lambda: self.runtime.refresh_models(),
             bg=BG_PANEL,
             hover=BORDER_SUBTLE,
-            padx=10,
-            pady=4,
-        ).pack(side=tk.LEFT)
+            padx=8,
+            pady=3,
+            font_size=9,
+        ).grid(row=0, column=2, padx=(0, 8))
+
+        self._thinking_var = tk.BooleanVar(value=self.config.thinking_enabled)
+        tk.Checkbutton(
+            toolbar,
+            text="Thinking",
+            variable=self._thinking_var,
+            command=self._on_thinking_toggled,
+            bg=BG_DARK,
+            fg=FG_PRIMARY,
+            activebackground=BG_DARK,
+            activeforeground=FG_PRIMARY,
+            selectcolor=BG_PANEL,
+            font=(self._font_family, 9),
+            cursor="hand2",
+        ).grid(row=0, column=3, sticky="e", padx=(0, 6))
 
         self._auto_min_var = tk.BooleanVar(value=self.config.auto_minimize_on_run)
         tk.Checkbutton(
             toolbar,
-            text="Auto-minimize while running",
+            text="Auto-min",
             variable=self._auto_min_var,
             command=self._on_auto_minimize_toggled,
             bg=BG_DARK,
@@ -346,26 +378,58 @@ class ControllerApp:
             activebackground=BG_DARK,
             activeforeground=FG_PRIMARY,
             selectcolor=BG_PANEL,
-            font=(self._font_family, 10),
+            font=(self._font_family, 9),
             cursor="hand2",
-        ).pack(side=tk.LEFT, padx=(16, 0))
+        ).grid(row=0, column=4, sticky="e")
+
+        # Row 2: Two independently resizable halves (Upper = Responses, Lower = Text Field)
+        self._paned = tk.PanedWindow(
+            self.root,
+            orient=tk.VERTICAL,
+            bg=BORDER_SUBTLE,
+            sashwidth=8,
+            sashrelief=tk.FLAT,
+            bd=0,
+            opaqueresize=True,
+            cursor="sb_v_double_arrow",
+        )
+        self._paned.grid(row=2, column=0, sticky="nsew", padx=10, pady=(0, 10))
+        self._paned.bind("<Configure>", self._on_paned_configure)
+        self._paned.bind("<ButtonPress-1>", self._on_sash_press)
+        self._paned.bind("<ButtonRelease-1>", self._on_sash_release)
+
+        # --- UPPER HALF: Model Responses ---
+        upper_pane = tk.Frame(self._paned, bg=BG_DARK, cursor="arrow")
+        upper_pane.columnconfigure(0, weight=1)
+        upper_pane.rowconfigure(0, weight=0)
+        upper_pane.rowconfigure(1, weight=1)
+
+        upper_header = tk.Frame(upper_pane, bg=BG_PANEL, padx=10, pady=4)
+        upper_header.grid(row=0, column=0, sticky="ew")
+
+        tk.Label(
+            upper_header,
+            text="Model Responses",
+            bg=BG_PANEL,
+            fg=FG_MUTED,
+            font=(self._font_family, 9, "bold"),
+        ).pack(side=tk.LEFT)
 
         self._make_button(
-            toolbar,
-            "Clear Chat",
+            upper_header,
+            "Clear",
             self._clear_chat,
-            bg=BG_PANEL,
+            bg=BG_DARK,
             hover=BORDER_SUBTLE,
-            padx=10,
-            pady=4,
+            padx=8,
+            pady=2,
+            font_size=8,
         ).pack(side=tk.RIGHT)
 
-        # Chat log area
-        chat_frame = tk.Frame(self.root, bg=BG_DARK)
-        chat_frame.pack(fill=tk.BOTH, expand=True, padx=14, pady=(0, 8))
-
         self._chat_log = scrolledtext.ScrolledText(
-            chat_frame,
+            upper_pane,
+            width=1,
+            height=1,
             wrap=tk.WORD,
             state=tk.DISABLED,
             bg=BG_INPUT,
@@ -373,23 +437,23 @@ class ControllerApp:
             relief=tk.FLAT,
             highlightthickness=1,
             highlightbackground=BORDER_SUBTLE,
-            padx=12,
-            pady=10,
-            font=(self._font_family, 11),
+            padx=10,
+            pady=8,
+            font=(self._font_family, 10),
         )
-        self._chat_log.pack(fill=tk.BOTH, expand=True)
+        self._chat_log.grid(row=1, column=0, sticky="nsew")
 
         self._chat_log.tag_configure(
-            "user_label", foreground="#38BDF8", font=(self._font_family, 10, "bold")
+            "user_label", foreground="#38BDF8", font=(self._font_family, 9, "bold")
         )
         self._chat_log.tag_configure(
-            "user_body", foreground=FG_PRIMARY, font=(self._font_family, 11)
+            "user_body", foreground=FG_PRIMARY, font=(self._font_family, 10)
         )
         self._chat_log.tag_configure(
-            "assistant_label", foreground="#A78BFA", font=(self._font_family, 10, "bold")
+            "assistant_label", foreground="#A78BFA", font=(self._font_family, 9, "bold")
         )
         self._chat_log.tag_configure(
-            "assistant_body", foreground=FG_PRIMARY, font=(self._font_family, 11)
+            "assistant_body", foreground=FG_PRIMARY, font=(self._font_family, 10)
         )
         self._chat_log.tag_configure(
             "tool_label", foreground="#FBBF24", font=(self._mono_family, 9, "bold")
@@ -398,19 +462,56 @@ class ControllerApp:
             "tool_body", foreground="#CBD5E1", font=(self._mono_family, 9)
         )
         self._chat_log.tag_configure(
-            "system", foreground=FG_MUTED, font=(self._font_family, 10, "italic")
+            "thinking_label", foreground="#818CF8", font=(self._font_family, 9, "bold")
         )
         self._chat_log.tag_configure(
-            "error", foreground="#FCA5A5", font=(self._font_family, 10, "bold")
+            "thinking_body", foreground="#94A3B8", font=(self._font_family, 9, "italic")
+        )
+        self._chat_log.tag_configure(
+            "thinking_short", foreground="#94A3B8", font=(self._font_family, 9, "italic")
+        )
+        self._chat_log.tag_configure(
+            "thinking_toggle",
+            foreground="#60A5FA",
+            font=(self._font_family, 9, "underline"),
+        )
+        self._chat_log.tag_configure(
+            "system", foreground=FG_MUTED, font=(self._font_family, 9, "italic")
+        )
+        self._chat_log.tag_configure(
+            "error", foreground="#FCA5A5", font=(self._font_family, 9, "bold")
         )
 
-        # Input panel
-        input_panel = tk.Frame(self.root, bg=BG_PANEL, padx=14, pady=10)
-        input_panel.pack(fill=tk.X)
+        # --- LOWER HALF: Text Input Field + Controls ---
+        lower_pane = tk.Frame(self._paned, bg=BG_DARK, cursor="arrow")
+        lower_pane.columnconfigure(0, weight=1)
+        lower_pane.rowconfigure(0, weight=0)
+        lower_pane.rowconfigure(1, weight=1)
+        lower_pane.rowconfigure(2, weight=0)
 
-        self._input_box = tk.Text(
-            input_panel,
-            height=3,
+        lower_header = tk.Frame(lower_pane, bg=BG_PANEL, padx=10, pady=4)
+        lower_header.grid(row=0, column=0, sticky="ew")
+
+        tk.Label(
+            lower_header,
+            text="Your Prompt",
+            bg=BG_PANEL,
+            fg=FG_MUTED,
+            font=(self._font_family, 9, "bold"),
+        ).pack(side=tk.LEFT)
+
+        tk.Label(
+            lower_header,
+            text="Enter: Send · Shift+Enter: Newline",
+            bg=BG_PANEL,
+            fg="#64748B",
+            font=(self._font_family, 8),
+        ).pack(side=tk.RIGHT)
+
+        self._input_box = scrolledtext.ScrolledText(
+            lower_pane,
+            width=1,
+            height=1,
             wrap=tk.WORD,
             bg=BG_INPUT,
             fg=FG_PRIMARY,
@@ -423,54 +524,90 @@ class ControllerApp:
             pady=8,
             font=(self._font_family, 11),
         )
-        self._input_box.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        self._input_box.grid(row=1, column=0, sticky="nsew")
         self._input_box.bind("<Return>", self._on_enter_key)
         self._input_box.bind("<Shift-Return>", lambda _e: None)
 
-        action_btns = tk.Frame(input_panel, bg=BG_PANEL, padx=10)
-        action_btns.pack(side=tk.RIGHT, fill=tk.Y)
+        action_bar = tk.Frame(lower_pane, bg=BG_PANEL, padx=10, pady=6)
+        action_bar.grid(row=2, column=0, sticky="ew")
+        action_bar.columnconfigure(0, weight=1)
+
+        self._status_text = tk.StringVar(value="Starting...")
+        tk.Label(
+            action_bar,
+            textvariable=self._status_text,
+            bg=BG_PANEL,
+            fg=FG_MUTED,
+            anchor="w",
+            font=(self._font_family, 9),
+        ).grid(row=0, column=0, sticky="ew", padx=(0, 8))
+
+        btn_group = tk.Frame(action_bar, bg=BG_PANEL)
+        btn_group.grid(row=0, column=1, sticky="e")
+
+        self._stop_btn = self._make_button(
+            btn_group,
+            "Stop",
+            self._stop_generation,
+            bg=DANGER,
+            hover=DANGER_HOVER,
+            padx=14,
+            pady=6,
+            font_size=10,
+        )
+        self._stop_btn.configure(state=tk.DISABLED)
+        self._stop_btn.pack(side=tk.LEFT, padx=(0, 6))
 
         self._send_btn = self._make_button(
-            action_btns,
+            btn_group,
             "Send",
             self._send_message,
             bg=ACCENT,
             hover=ACCENT_HOVER,
             bold=True,
-            padx=22,
-            pady=10,
-        )
-        self._send_btn.pack(fill=tk.X, pady=(0, 6))
-
-        self._stop_btn = self._make_button(
-            action_btns,
-            "Stop",
-            self._stop_generation,
-            bg=DANGER,
-            hover=DANGER_HOVER,
-            padx=22,
+            padx=18,
             pady=6,
+            font_size=10,
         )
-        self._stop_btn.configure(state=tk.DISABLED)
-        self._stop_btn.pack(fill=tk.X)
+        self._send_btn.pack(side=tk.LEFT)
 
-        # Bottom status bar
-        status_bar = tk.Frame(self.root, bg=BG_DARK, padx=14, pady=6)
-        status_bar.pack(fill=tk.X)
-
-        self._status_text = tk.StringVar(
-            value="Starting... Tap the floating AI button anytime to return to this window."
-        )
-        tk.Label(
-            status_bar,
-            textvariable=self._status_text,
-            bg=BG_DARK,
-            fg=FG_MUTED,
-            anchor="w",
-            font=(self._font_family, 9),
-        ).pack(side=tk.LEFT, fill=tk.X, expand=True)
+        # Add both panes with stretch="always" and guaranteed minsize so both scale
+        # independently and neither half is ever hidden when shrinking the window.
+        self._paned.add(upper_pane, minsize=95, stretch="always")
+        self._paned.add(lower_pane, minsize=110, stretch="always")
 
         self._input_box.focus_set()
+
+    def _on_sash_press(self, _event: tk.Event) -> None:
+        self._dragging_sash = True
+
+    def _on_sash_release(self, _event: tk.Event) -> None:
+        self._dragging_sash = False
+        try:
+            height = self._paned.winfo_height()
+            if height > 0:
+                _, sash_y = self._paned.sash_coord(0)
+                self._split_ratio = max(0.2, min(0.8, sash_y / height))
+        except tk.TclError:
+            pass
+
+    def _on_paned_configure(self, event: tk.Event) -> None:
+        if self._dragging_sash or event.height <= 0:
+            return
+        if event.height != self._last_paned_height:
+            self._last_paned_height = event.height
+            self.root.after_idle(lambda h=event.height: self._apply_split_ratio(h))
+
+    def _apply_split_ratio(self, height: int) -> None:
+        try:
+            min_upper = 95
+            min_lower = 110
+            sash_w = 8
+            max_y = max(min_upper, height - min_lower - sash_w)
+            target_y = max(min_upper, min(max_y, int(height * self._split_ratio)))
+            self._paned.sash_place(0, 0, target_y)
+        except tk.TclError:
+            pass
 
     def _make_button(
         self,
@@ -483,6 +620,7 @@ class ControllerApp:
         bold: bool = False,
         padx: int = 12,
         pady: int = 6,
+        font_size: int = 10,
     ) -> tk.Button:
         weight = "bold" if bold else "normal"
         return tk.Button(
@@ -497,7 +635,7 @@ class ControllerApp:
             relief=tk.FLAT,
             padx=padx,
             pady=pady,
-            font=(self._font_family, 10, weight),
+            font=(self._font_family, font_size, weight),
             cursor="hand2",
         )
 
@@ -540,6 +678,8 @@ class ControllerApp:
 
     def _clear_chat(self) -> None:
         self.runtime.clear_history()
+        self._active_think_tag = None
+        self._think_blocks.clear()
         self._chat_log.configure(state=tk.NORMAL)
         self._chat_log.delete("1.0", tk.END)
         self._chat_log.configure(state=tk.DISABLED)
@@ -554,6 +694,11 @@ class ControllerApp:
 
     def _on_model_changed(self, _event: Any = None) -> None:
         self._sync_model_from_ui()
+
+    def _on_thinking_toggled(self) -> None:
+        self.config.thinking_enabled = bool(self._thinking_var.get())
+        self.config.save()
+        self.runtime.update_config(self.config)
 
     def _on_auto_minimize_toggled(self) -> None:
         self.config.auto_minimize_on_run = bool(self._auto_min_var.get())
@@ -645,18 +790,18 @@ class ControllerApp:
 
             if state in {"connected", "idle"}:
                 count = payload.get("tool_count", self.runtime.bridge.tool_count)
-                self._status_dot.configure(text=f"  ● MCP Connected ({count} tools)", fg=SUCCESS)
+                self._status_dot.configure(text=f"● MCP ({count} tools)", fg=SUCCESS)
                 self._set_working(False)
             elif state == "working":
-                self._status_dot.configure(text="  ● Running...", fg=WARNING)
+                self._status_dot.configure(text="● Running...", fg=WARNING)
                 self._set_working(True)
             elif state == "connecting":
-                self._status_dot.configure(text="  ● Connecting...", fg="#38BDF8")
+                self._status_dot.configure(text="● Connecting...", fg="#38BDF8")
             elif state == "disconnected":
-                self._status_dot.configure(text="  ● Disconnected", fg=FG_MUTED)
+                self._status_dot.configure(text="● Disconnected", fg=FG_MUTED)
                 self._set_working(False)
             elif state == "error":
-                self._status_dot.configure(text="  ● Error", fg="#EF4444")
+                self._status_dot.configure(text="● Error", fg="#EF4444")
                 self._set_working(False)
 
         elif event_type == "models_loaded":
@@ -667,7 +812,21 @@ class ControllerApp:
                     self._model_var.set(models[0])
                     self._sync_model_from_ui()
 
+        elif event_type == "thinking_start":
+            self._start_thinking_block()
+
+        elif event_type == "thinking_delta":
+            self._append_thinking_delta(str(payload.get("delta", "")))
+
+        elif event_type == "thinking_done":
+            self._finalize_thinking_block(
+                full=str(payload.get("full", "")),
+                short=str(payload.get("short", "")),
+            )
+
         elif event_type == "tool_call":
+            if self._active_think_tag:
+                self._finalize_active_think_if_open()
             name = payload.get("name", "")
             args = payload.get("arguments", {})
             args_preview = json.dumps(args, ensure_ascii=False)
@@ -682,6 +841,8 @@ class ControllerApp:
             self._append_log([(f"   {preview}\n\n", tag)])
 
         elif event_type == "assistant_message":
+            if self._active_think_tag:
+                self._finalize_active_think_if_open()
             content = payload.get("content", "")
             self._append_log(
                 [
@@ -691,10 +852,98 @@ class ControllerApp:
             )
 
         elif event_type == "system_message":
+            if self._active_think_tag:
+                self._finalize_active_think_if_open()
             self._append_system(payload.get("content", ""))
 
         elif event_type == "error":
+            if self._active_think_tag:
+                self._finalize_active_think_if_open()
             self._append_log([(f"{payload.get('content', '')}\n\n", "error")])
+
+    def _start_thinking_block(self) -> None:
+        self._think_counter += 1
+        tag = f"think_block_{self._think_counter}"
+        self._active_think_tag = tag
+        self._think_blocks[tag] = {"full": "", "short": "", "expanded": True}
+        self._chat_log.tag_bind(tag, "<Button-1>", lambda _e, t=tag: self._toggle_think_block(t))
+        self._chat_log.tag_bind(
+            tag, "<Enter>", lambda _e: self._chat_log.configure(cursor="hand2")
+        )
+        self._chat_log.tag_bind(
+            tag, "<Leave>", lambda _e: self._chat_log.configure(cursor="xterm")
+        )
+        self._chat_log.configure(state=tk.NORMAL)
+        self._chat_log.insert(tk.END, "Thinking…\n", ("thinking_label", tag))
+        self._chat_log.see(tk.END)
+        self._chat_log.configure(state=tk.DISABLED)
+
+    def _append_thinking_delta(self, delta: str) -> None:
+        if not delta:
+            return
+        if not self._active_think_tag:
+            self._start_thinking_block()
+        tag = self._active_think_tag
+        assert tag is not None
+        self._think_blocks[tag]["full"] += delta
+        self._chat_log.configure(state=tk.NORMAL)
+        self._chat_log.insert(tk.END, delta, ("thinking_body", tag))
+        self._chat_log.see(tk.END)
+        self._chat_log.configure(state=tk.DISABLED)
+
+    def _finalize_active_think_if_open(self) -> None:
+        tag = self._active_think_tag
+        if not tag:
+            return
+        full = self._think_blocks.get(tag, {}).get("full", "").strip()
+        from voice_pc_controller.mcp_bridge import shorten_thinking_text
+
+        self._finalize_thinking_block(full=full, short=shorten_thinking_text(full))
+
+    def _finalize_thinking_block(self, *, full: str, short: str) -> None:
+        tag = self._active_think_tag
+        if not tag or tag not in self._think_blocks:
+            return
+        self._active_think_tag = None
+        full_text = full.strip() or self._think_blocks[tag]["full"].strip()
+        short_text = short.strip() or full_text
+        self._think_blocks[tag]["full"] = full_text
+        self._think_blocks[tag]["short"] = short_text
+        self._think_blocks[tag]["expanded"] = False
+        self._replace_think_block(tag, expanded=False)
+
+    def _toggle_think_block(self, tag: str) -> None:
+        if tag == self._active_think_tag:
+            return
+        info = self._think_blocks.get(tag)
+        if not info:
+            return
+        info["expanded"] = not info["expanded"]
+        self._replace_think_block(tag, expanded=info["expanded"])
+
+    def _replace_think_block(self, tag: str, *, expanded: bool) -> None:
+        info = self._think_blocks.get(tag)
+        if not info:
+            return
+        ranges = self._chat_log.tag_ranges(tag)
+        if not ranges:
+            return
+        start, end = ranges[0], ranges[-1]
+        self._chat_log.configure(state=tk.NORMAL)
+        self._chat_log.delete(start, end)
+        self._chat_log.mark_set("think_ins", start)
+        self._chat_log.mark_gravity("think_ins", tk.RIGHT)
+        if expanded:
+            self._chat_log.insert("think_ins", "Thinking ", ("thinking_label", tag))
+            self._chat_log.insert("think_ins", "[hide]\n", ("thinking_toggle", tag))
+            self._chat_log.insert("think_ins", f"{info['full']}\n\n", ("thinking_body", tag))
+        else:
+            self._chat_log.insert("think_ins", "Thinking: ", ("thinking_label", tag))
+            self._chat_log.insert("think_ins", f"{info['short']} ", ("thinking_short", tag))
+            self._chat_log.insert("think_ins", "[show]\n\n", ("thinking_toggle", tag))
+        self._chat_log.mark_unset("think_ins")
+        self._chat_log.see(tk.END)
+        self._chat_log.configure(state=tk.DISABLED)
 
     def _on_close(self) -> None:
         self._sync_model_from_ui()

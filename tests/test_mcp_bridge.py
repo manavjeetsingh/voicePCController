@@ -16,6 +16,8 @@ from voice_pc_controller.mcp_bridge import (
     extract_ollama_model_names,
     mcp_tools_to_ollama,
     parse_tool_arguments,
+    shorten_thinking_text,
+    split_inline_think_tags,
 )
 
 
@@ -231,6 +233,78 @@ class BridgeLoopTests(unittest.IsolatedAsyncioTestCase):
 
         result = await bridge.send_prompt("Loop forever", chat_client=fake_ollama)
         self.assertIn("maximum of 1 tool steps", result)
+
+    async def test_streaming_thinking_emits_deltas_then_shortens_before_final_response(self) -> None:
+        events: list[tuple[str, dict]] = []
+        bridge = OllamaMCPBridge(
+            AppConfig(model="qwen3:8b", thinking_enabled=True),
+            lambda kind, payload: events.append((kind, payload)),
+        )
+        bridge._session = _FakeMCPSession({})
+
+        class _StreamingOllamaClient:
+            def __init__(self) -> None:
+                self.requests: list[dict] = []
+
+            async def chat(self, **kwargs):
+                self.requests.append(kwargs)
+
+                async def _gen():
+                    yield {"message": {"role": "assistant", "thinking": "Step one: check "}}
+                    yield {"message": {"role": "assistant", "thinking": "the desktop.\nStep two: answer clearly."}}
+                    yield {"message": {"role": "assistant", "content": "All "}}
+                    yield {"message": {"role": "assistant", "content": "done!"}}
+
+                return _gen()
+
+        client = _StreamingOllamaClient()
+        answer = await bridge.send_prompt("Say hi", chat_client=client)
+        self.assertEqual(answer, "All done!")
+        self.assertTrue(client.requests[0]["think"])
+
+        kinds = [k for k, _ in events]
+        self.assertIn("thinking_start", kinds)
+        self.assertIn("thinking_delta", kinds)
+        self.assertIn("thinking_done", kinds)
+        self.assertLess(kinds.index("thinking_done"), kinds.index("assistant_message"))
+
+        done_payload = next(p for k, p in events if k == "thinking_done")
+        self.assertIn("Step one", done_payload["full"])
+        self.assertNotIn("\n", done_payload["short"])
+
+    async def test_thinking_disabled_passes_think_false_and_falls_back_if_unsupported(self) -> None:
+        events: list[tuple[str, dict]] = []
+        bridge = OllamaMCPBridge(
+            AppConfig(model="llama3.1:8b", thinking_enabled=False),
+            lambda kind, payload: events.append((kind, payload)),
+        )
+        bridge._session = _FakeMCPSession({})
+
+        class _UnsupportedThinkClient:
+            def __init__(self) -> None:
+                self.calls: list[dict] = []
+
+            async def chat(self, **kwargs):
+                self.calls.append(dict(kwargs))
+                if "think" in kwargs:
+                    raise RuntimeError("llama3.1:8b does not support thinking")
+                return {"message": {"role": "assistant", "content": "Hello!"}}
+
+        client = _UnsupportedThinkClient()
+        answer = await bridge.send_prompt("Hi", chat_client=client)
+        self.assertEqual(answer, "Hello!")
+        self.assertFalse(client.calls[0]["think"])
+        self.assertNotIn("think", client.calls[1])
+
+    def test_shorten_thinking_and_inline_think_tags(self) -> None:
+        short = shorten_thinking_text("Line 1\n\n   Line 2   " + ("x" * 200), max_chars=40)
+        self.assertLessEqual(len(short), 40)
+        self.assertTrue(short.endswith("…"))
+        self.assertNotIn("\n", short)
+
+        cleaned, thinking = split_inline_think_tags("<think>Plan A\nPlan B</think>\nFinal answer")
+        self.assertEqual(cleaned, "Final answer")
+        self.assertEqual(thinking, "Plan A\nPlan B")
 
 
 if __name__ == "__main__":
