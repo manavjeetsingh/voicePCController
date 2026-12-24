@@ -18,6 +18,21 @@ EventCallback = Callable[[str, dict[str, Any]], None]
 MAX_TOOL_OUTPUT_CHARS = 24000
 
 
+def find_uv_executable() -> str | None:
+    """Locate the `uv` executable on PATH or in standard user install directories."""
+    found = shutil.which("uv")
+    if found:
+        return found
+    exe_name = "uv.exe" if Path.home().drive else "uv"
+    for candidate in (
+        Path.home() / ".local" / "bin" / exe_name,
+        Path.home() / ".cargo" / "bin" / exe_name,
+    ):
+        if candidate.is_file():
+            return str(candidate)
+    return None
+
+
 def build_windows_mcp_server_args(config: AppConfig) -> list[str]:
     """Build the `uv` argument list to launch windows-mcp over stdio."""
     args = [
@@ -269,7 +284,7 @@ class OllamaMCPBridge:
                         f"windows-mcp directory not found: {mcp_dir}. "
                         "Run update_windows_mcp.ps1 (or .sh) first."
                     )
-                uv_bin = shutil.which("uv")
+                uv_bin = find_uv_executable()
                 if not uv_bin:
                     raise FileNotFoundError(
                         "'uv' was not found on PATH. Install uv to launch windows-mcp."
