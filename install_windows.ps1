@@ -95,7 +95,7 @@ function Get-OllamaModels {
             $models += $parts[0]
         }
     }
-    return ,$models
+    return $models
 }
 
 function Save-SelectedModel {
@@ -205,7 +205,7 @@ if (-not (Get-Command ollama -ErrorAction SilentlyContinue)) {
 }
 
 try {
-    $AvailableModels = @(Get-OllamaModels)
+    [string[]]$AvailableModels = @(Get-OllamaModels)
 }
 catch {
     Write-Host ''
