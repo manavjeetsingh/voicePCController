@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import Callable
 from typing import Any
 
@@ -100,6 +101,8 @@ class SpeechEngine:
         self._queue: queue.Queue[str | None] = queue.Queue()
         self._lock = threading.Lock()
         self._active_proc: subprocess.Popen[Any] | None = None
+        self._speaking_now = False
+        self._last_spoke_at = 0.0
         self._closed = False
         self._thread = threading.Thread(
             target=self._worker,
@@ -111,6 +114,16 @@ class SpeechEngine:
     @property
     def enabled(self) -> bool:
         return self._enabled
+
+    @property
+    def is_speaking(self) -> bool:
+        """True while audio is playing, queued, or within a brief post-speech echo cooldown."""
+        with self._lock:
+            active = self._speaking_now or (
+                self._active_proc is not None and self._active_proc.poll() is None
+            )
+            recent = (time.monotonic() - self._last_spoke_at) < 0.45
+        return active or recent or not self._queue.empty()
 
     def set_enabled(self, enabled: bool) -> None:
         self._enabled = bool(enabled)
@@ -157,6 +170,8 @@ class SpeechEngine:
                 return
             if not self._enabled or self._closed:
                 continue
+            with self._lock:
+                self._speaking_now = True
             try:
                 if self._speaker_fn is not None:
                     self._speaker_fn(item, self._rate)
@@ -165,6 +180,10 @@ class SpeechEngine:
             except Exception:
                 # Never crash the worker thread if host audio/TTS fails temporarily.
                 pass
+            finally:
+                with self._lock:
+                    self._speaking_now = False
+                    self._last_spoke_at = time.monotonic()
 
     def _speak_native(self, text: str, rate: int) -> None:
         built = build_tts_command(rate=rate)

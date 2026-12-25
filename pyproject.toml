@@ -6,7 +6,10 @@ readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
     "mcp>=1.0.0",
+    "numpy>=1.26.0",
     "ollama>=0.5.0",
+    "onnx-asr[cpu,hub]",
+    "sounddevice>=0.5.0",
 ]
 
 [project.optional-dependencies]

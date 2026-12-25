@@ -176,6 +176,15 @@ Invoke-Native -FilePath 'uv' -Arguments @('python', 'install', '3.14') | Out-Nul
 Write-Host 'Installing voicePCController dependencies...'
 Invoke-Native -FilePath 'uv' -Arguments @('--directory', $ScriptDir, 'sync', '--python', '3.14') | Out-Null
 
+Write-Host 'Pre-downloading local multi-accent voice input model (nemo-parakeet-tdt-0.6b-v3 int8)...'
+$asrCode = Invoke-Native -FilePath 'uv' -Arguments @(
+    '--directory', $ScriptDir, 'run', 'python', '-c',
+    'import onnx_asr; onnx_asr.load_model("nemo-parakeet-tdt-0.6b-v3", quantization="int8")'
+) -AllowFailure
+if ($asrCode -ne 0) {
+    Write-Warning 'Could not pre-download the voice model right now; it will download automatically when you open the app.'
+}
+
 Write-Host 'Installing windows-mcp dependencies (this may take a minute on first run)...'
 Invoke-Native -FilePath 'uv' -Arguments @('--directory', $WindowsMcpDir, 'sync', '--python', '3.14') | Out-Null
 

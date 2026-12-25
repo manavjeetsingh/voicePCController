@@ -46,6 +46,13 @@ STATE_STYLES: dict[str, dict[str, str]] = {
         "dot": "#F59E0B",
         "label": "RUN",
     },
+    "hearing": {
+        "ring": "#22D3EE",
+        "fill": "#1E293B",
+        "text": "#ECFEFF",
+        "dot": "#22D3EE",
+        "label": "MIC",
+    },
     "error": {
         "ring": "#EF4444",
         "fill": "#1E293B",

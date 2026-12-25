@@ -41,6 +41,11 @@ from voice_pc_controller.tts import (
     build_tts_command,
     clean_text_for_speech,
 )
+from voice_pc_controller.voice_input import (
+    UtteranceSegmenter,
+    clean_transcript,
+    compute_rms,
+)
 
 
 class _FakeMCPSession:
@@ -778,6 +783,49 @@ class TTSTests(unittest.TestCase):
             self.assertEqual(len(spoken), 1)
         finally:
             engine.shutdown()
+
+
+class VoiceInputTests(unittest.TestCase):
+    def test_compute_rms_and_clean_transcript(self) -> None:
+        self.assertEqual(compute_rms([]), 0.0)
+        self.assertAlmostEqual(compute_rms([0.5, -0.5, 0.5, -0.5]), 0.5, places=5)
+        self.assertEqual(clean_transcript("  [BLANK_AUDIO]  "), "")
+        self.assertEqual(clean_transcript("..."), "")
+        self.assertEqual(clean_transcript("  Open  YouTube (pause) please "), "Open YouTube please")
+
+    def test_utterance_segmenter_captures_speech_with_preroll_and_ignores_short_clicks(self) -> None:
+        seg = UtteranceSegmenter(
+            frame_seconds=0.1,
+            threshold=0.05,
+            silence_seconds=0.3,
+            min_speech_seconds=0.2,
+            pre_roll_seconds=0.2,
+        )
+        quiet = [0.001] * 10
+        loud = [0.2] * 10
+
+        # Brief 1-frame click (< min_speech_seconds) should be discarded after silence
+        self.assertIsNone(seg.push_frame(quiet))
+        self.assertIsNone(seg.push_frame(loud))
+        self.assertTrue(seg.is_hearing_speech)
+        self.assertIsNone(seg.push_frame(quiet))
+        self.assertIsNone(seg.push_frame(quiet))
+        self.assertIsNone(seg.push_frame(quiet))  # discarded because only 1 speech frame
+        self.assertFalse(seg.is_hearing_speech)
+
+        # Real utterance: 2 pre-roll quiet frames + 3 loud frames + 3 trailing silence frames
+        self.assertIsNone(seg.push_frame(quiet))
+        self.assertIsNone(seg.push_frame(quiet))
+        self.assertIsNone(seg.push_frame(loud))
+        self.assertIsNone(seg.push_frame(loud))
+        self.assertIsNone(seg.push_frame(loud))
+        self.assertIsNone(seg.push_frame(quiet))
+        self.assertIsNone(seg.push_frame(quiet))
+        completed = seg.push_frame(quiet)
+        self.assertIsNotNone(completed)
+        # Pre-roll (2) + speech (3) + trailing silence (3) = 8 frames
+        self.assertEqual(len(completed or []), 8)
+        self.assertFalse(seg.is_hearing_speech)
 
 
 if __name__ == "__main__":

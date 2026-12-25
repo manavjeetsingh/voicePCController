@@ -8,10 +8,11 @@ import tkinter as tk
 from tkinter import messagebox, scrolledtext, ttk
 from typing import Any
 
-from voice_pc_controller.config import AppConfig
+from voice_pc_controller.config import SUPPORTED_VOICE_MODELS, AppConfig
 from voice_pc_controller.mcp_bridge import AgentRuntime
 from voice_pc_controller.overlay import TouchOverlay
 from voice_pc_controller.tts import SpeechEngine
+from voice_pc_controller.voice_input import VoiceInputEngine
 
 BG_DARK = "#0F172A"
 BG_PANEL = "#1E293B"
@@ -37,7 +38,7 @@ class SettingsDialog(tk.Toplevel):
         self.transient(parent)
         self.grab_set()
         self.resizable(True, True)
-        self.geometry("640x650")
+        self.geometry("650x740")
 
         self._config = config
         self._on_save = on_save
@@ -58,6 +59,8 @@ class SettingsDialog(tk.Toplevel):
             ("enabled_tools", "Windows Tools CSV (blank=all)", config.enabled_tools),
             ("playwright_enabled_tools", "Playwright Tools CSV (blank=all)", config.playwright_enabled_tools),
             ("tts_rate", "Speech Rate (-10 to 10)", str(config.tts_rate)),
+            ("voice_threshold", "Mic Threshold (RMS, e.g. 0.018)", str(config.voice_threshold)),
+            ("voice_silence_seconds", "Mic Silence Timeout (sec)", str(config.voice_silence_seconds)),
         ]
 
         row = 0
@@ -147,6 +150,24 @@ class SettingsDialog(tk.Toplevel):
 
         tk.Label(
             container,
+            text="Voice Model (STT)",
+            bg=BG_DARK,
+            fg=FG_PRIMARY,
+            font=(font_family, 10),
+            anchor="w",
+        ).grid(row=row, column=0, sticky="w", pady=(0, 8), padx=(0, 12))
+
+        self._voice_model_var = tk.StringVar(value=config.voice_model)
+        ttk.Combobox(
+            container,
+            textvariable=self._voice_model_var,
+            values=list(SUPPORTED_VOICE_MODELS),
+            font=(font_family, 10),
+        ).grid(row=row, column=1, sticky="ew", pady=(0, 8))
+        row += 1
+
+        tk.Label(
+            container,
             text="System Prompt",
             bg=BG_DARK,
             fg=FG_PRIMARY,
@@ -211,10 +232,12 @@ class SettingsDialog(tk.Toplevel):
             num_ctx = max(2048, int(self._vars["num_ctx"].get().strip()))
             max_steps = max(1, int(self._vars["max_tool_steps"].get().strip()))
             tts_rate = max(-10, min(10, int(self._vars["tts_rate"].get().strip())))
+            voice_threshold = max(0.002, float(self._vars["voice_threshold"].get().strip()))
+            voice_silence = max(0.3, float(self._vars["voice_silence_seconds"].get().strip()))
         except ValueError:
             messagebox.showerror(
                 "Invalid Number",
-                "Context Length, Max Tool Steps, and Speech Rate must be valid integers.",
+                "Numeric settings (Context Length, Max Steps, Speech Rate, Mic Threshold, Silence Timeout) must be valid numbers.",
                 parent=self,
             )
             return
@@ -236,6 +259,10 @@ class SettingsDialog(tk.Toplevel):
             thinking_enabled=self._config.thinking_enabled,
             tts_enabled=self._config.tts_enabled,
             tts_rate=tts_rate,
+            voice_input_enabled=self._config.voice_input_enabled,
+            voice_model=self._voice_model_var.get().strip() or self._config.voice_model,
+            voice_threshold=voice_threshold,
+            voice_silence_seconds=voice_silence,
             stream_responses=self._config.stream_responses,
             system_prompt=self._prompt_text.get("1.0", tk.END).strip(),
             overlay_x=self._config.overlay_x,
@@ -282,11 +309,20 @@ class ControllerApp:
             rate=self.config.tts_rate,
         )
         self.runtime = AgentRuntime(self.config, self._on_runtime_event)
+        self.voice = VoiceInputEngine(
+            model_name=self.config.voice_model,
+            enabled=self.config.voice_input_enabled,
+            threshold=self.config.voice_threshold,
+            silence_seconds=self.config.voice_silence_seconds,
+            on_transcript=self._on_voice_transcript,
+            on_status=self._on_voice_status,
+            should_pause=lambda: self._is_working or self.tts.is_speaking,
+        )
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self.root.bind("<Unmap>", self._on_main_unmap)
 
         self._append_system(
-            "Ready. Type in the lower box to control Windows with your local Ollama model. "
+            "Ready. Speak out loud or type in the lower box to control Windows with your local Ollama model. "
             "Drag the divider between the two halves to resize them, or tap the floating AI button "
             "anytime to return when minimized."
         )
@@ -403,6 +439,21 @@ class ControllerApp:
             font_size=9,
         ).grid(row=0, column=2, padx=(0, 8))
 
+        self._voice_var = tk.BooleanVar(value=self.config.voice_input_enabled)
+        tk.Checkbutton(
+            toolbar,
+            text="Voice",
+            variable=self._voice_var,
+            command=self._on_voice_toggled,
+            bg=BG_DARK,
+            fg=FG_PRIMARY,
+            activebackground=BG_DARK,
+            activeforeground=FG_PRIMARY,
+            selectcolor=BG_PANEL,
+            font=(self._font_family, 9),
+            cursor="hand2",
+        ).grid(row=0, column=3, sticky="e", padx=(0, 6))
+
         self._tts_var = tk.BooleanVar(value=self.config.tts_enabled)
         tk.Checkbutton(
             toolbar,
@@ -416,7 +467,7 @@ class ControllerApp:
             selectcolor=BG_PANEL,
             font=(self._font_family, 9),
             cursor="hand2",
-        ).grid(row=0, column=3, sticky="e", padx=(0, 6))
+        ).grid(row=0, column=4, sticky="e", padx=(0, 6))
 
         self._thinking_var = tk.BooleanVar(value=self.config.thinking_enabled)
         tk.Checkbutton(
@@ -431,7 +482,7 @@ class ControllerApp:
             selectcolor=BG_PANEL,
             font=(self._font_family, 9),
             cursor="hand2",
-        ).grid(row=0, column=4, sticky="e", padx=(0, 6))
+        ).grid(row=0, column=5, sticky="e", padx=(0, 6))
 
         self._auto_min_var = tk.BooleanVar(value=self.config.auto_minimize_on_run)
         tk.Checkbutton(
@@ -446,7 +497,7 @@ class ControllerApp:
             selectcolor=BG_PANEL,
             font=(self._font_family, 9),
             cursor="hand2",
-        ).grid(row=0, column=5, sticky="e")
+        ).grid(row=0, column=6, sticky="e")
 
         # Row 2: Two independently resizable halves (Upper = Responses, Lower = Text Field)
         self._paned = tk.PanedWindow(
@@ -574,6 +625,15 @@ class ControllerApp:
             fg=FG_MUTED,
             font=(self._font_family, 9, "bold"),
         ).pack(side=tk.LEFT)
+
+        self._voice_status_label = tk.Label(
+            lower_header,
+            text="● Mic: Starting...",
+            bg=BG_PANEL,
+            fg=FG_MUTED,
+            font=(self._font_family, 8, "bold"),
+        )
+        self._voice_status_label.pack(side=tk.LEFT, padx=(12, 0))
 
         tk.Label(
             lower_header,
@@ -737,17 +797,22 @@ class ControllerApp:
         text = self._input_box.get("1.0", tk.END).strip()
         if not text:
             return
+        self._input_box.delete("1.0", tk.END)
+        self._submit_prompt(text, source="You")
+
+    def _submit_prompt(self, text: str, *, source: str = "You") -> None:
+        if self._is_working or not text.strip():
+            return
 
         self._sync_model_from_ui()
         self.tts.stop()
-        self._input_box.delete("1.0", tk.END)
-        self._append_log([("You\n", "user_label"), (f"{text}\n\n", "user_body")])
+        self._append_log([(f"{source}\n", "user_label"), (f"{text.strip()}\n\n", "user_body")])
         self._set_working(True)
 
         if self.config.auto_minimize_on_run:
             self.root.after(120, self.minimize_to_overlay)
 
-        self.runtime.send_prompt(text)
+        self.runtime.send_prompt(text.strip())
 
     def _stop_generation(self) -> None:
         self.tts.stop()
@@ -772,6 +837,11 @@ class ControllerApp:
 
     def _on_model_changed(self, _event: Any = None) -> None:
         self._sync_model_from_ui()
+
+    def _on_voice_toggled(self) -> None:
+        self.config.voice_input_enabled = bool(self._voice_var.get())
+        self.config.save()
+        self.voice.set_enabled(self.config.voice_input_enabled)
 
     def _on_tts_toggled(self) -> None:
         self.config.tts_enabled = bool(self._tts_var.get())
@@ -811,6 +881,11 @@ class ControllerApp:
         self.config = updated
         self.config.save()
         self.tts.set_rate(self.config.tts_rate)
+        self.voice.configure(
+            model_name=self.config.voice_model,
+            threshold=self.config.voice_threshold,
+            silence_seconds=self.config.voice_silence_seconds,
+        )
         self.runtime.update_config(self.config)
         self._append_system("Settings saved.")
         if host_changed:
@@ -1057,8 +1132,48 @@ class ControllerApp:
         self._chat_log.see(tk.END)
         self._chat_log.configure(state=tk.DISABLED)
 
+    def _on_voice_status(self, state: str, message: str) -> None:
+        try:
+            self.root.after(0, self._handle_voice_status, state, message)
+        except tk.TclError:
+            pass
+
+    def _handle_voice_status(self, state: str, message: str) -> None:
+        colors = {
+            "listening": SUCCESS,
+            "hearing": "#22D3EE",
+            "transcribing": WARNING,
+            "loading": "#38BDF8",
+            "paused": FG_MUTED,
+            "off": "#64748B",
+            "error": "#EF4444",
+        }
+        self._voice_status_label.configure(
+            text=f"● {message}",
+            fg=colors.get(state, FG_MUTED),
+        )
+        if state == "hearing" and not self._is_working:
+            self.overlay.set_state("hearing")
+        elif state == "listening" and not self._is_working:
+            self.overlay.set_state("idle" if self.runtime.bridge.is_connected else "disconnected")
+        elif state == "error":
+            self._voice_var.set(False)
+            self._append_system(message)
+
+    def _on_voice_transcript(self, text: str) -> None:
+        try:
+            self.root.after(0, self._handle_voice_transcript, text)
+        except tk.TclError:
+            pass
+
+    def _handle_voice_transcript(self, text: str) -> None:
+        if self._is_working or not text.strip():
+            return
+        self._submit_prompt(text, source="You (Voice)")
+
     def _on_close(self) -> None:
         self._sync_model_from_ui()
+        self.voice.shutdown()
         self.tts.shutdown()
         self.overlay.destroy()
         self.runtime.shutdown()

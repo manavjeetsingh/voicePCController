@@ -16,6 +16,14 @@ DEFAULT_PLAYWRIGHT_TOOLS = (
     "browser_press_key,browser_navigate_back,browser_wait_for,browser_tabs"
 )
 
+DEFAULT_VOICE_MODEL = "nemo-parakeet-tdt-0.6b-v3"
+SUPPORTED_VOICE_MODELS = (
+    "nemo-parakeet-tdt-0.6b-v3",
+    "nemo-parakeet-tdt-0.6b-v2",
+    "whisper-base",
+    "onnx-community/whisper-small",
+)
+
 DEFAULT_SYSTEM_PROMPT = (
     "You are a local Windows desktop and web assistant connected to Windows-MCP and Playwright MCP tools. "
     "Rules for tool calls: "
@@ -61,6 +69,10 @@ class AppConfig:
     thinking_enabled: bool = True
     tts_enabled: bool = True
     tts_rate: int = 1
+    voice_input_enabled: bool = True
+    voice_model: str = DEFAULT_VOICE_MODEL
+    voice_threshold: float = 0.018
+    voice_silence_seconds: float = 1.2
     stream_responses: bool = True
     system_prompt: str = DEFAULT_SYSTEM_PROMPT
     overlay_x: int | None = None
