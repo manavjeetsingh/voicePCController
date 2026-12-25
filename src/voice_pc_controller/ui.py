@@ -190,6 +190,7 @@ class SettingsDialog(tk.Toplevel):
             enabled_tools=self._vars["enabled_tools"].get().strip(),
             auto_minimize_on_run=self._config.auto_minimize_on_run,
             thinking_enabled=self._config.thinking_enabled,
+            stream_responses=self._config.stream_responses,
             system_prompt=self._prompt_text.get("1.0", tk.END).strip(),
             overlay_x=self._config.overlay_x,
             overlay_y=self._config.overlay_y,
@@ -425,6 +426,15 @@ class ControllerApp:
             pady=2,
             font_size=8,
         ).pack(side=tk.RIGHT)
+
+        self._tps_var = tk.StringVar(value="-- tok/s")
+        tk.Label(
+            upper_header,
+            textvariable=self._tps_var,
+            bg=BG_PANEL,
+            fg="#38BDF8",
+            font=(self._mono_family, 9, "bold"),
+        ).pack(side=tk.RIGHT, padx=(0, 10))
 
         self._chat_log = scrolledtext.ScrolledText(
             upper_pane,
@@ -812,6 +822,17 @@ class ControllerApp:
                     self._model_var.set(models[0])
                     self._sync_model_from_ui()
 
+        elif event_type == "metrics":
+            tps = payload.get("tok_per_sec")
+            count = payload.get("eval_count")
+            live = bool(payload.get("live", False))
+            if isinstance(tps, (int, float)):
+                prefix = "~" if live else ""
+                if isinstance(count, int) and count > 0 and not live:
+                    self._tps_var.set(f"{tps:.1f} tok/s · {count} tok")
+                else:
+                    self._tps_var.set(f"{prefix}{tps:.1f} tok/s")
+
         elif event_type == "thinking_start":
             self._start_thinking_block()
 
@@ -844,9 +865,15 @@ class ControllerApp:
             if self._active_think_tag:
                 self._finalize_active_think_if_open()
             content = payload.get("content", "")
+            tps = payload.get("tok_per_sec")
+            header_line = (
+                f"{self.config.model}  ({tps:.1f} tok/s)\n"
+                if isinstance(tps, (int, float))
+                else f"{self.config.model}\n"
+            )
             self._append_log(
                 [
-                    (f"{self.config.model}\n", "assistant_label"),
+                    (header_line, "assistant_label"),
                     (f"{content}\n\n", "assistant_body"),
                 ]
             )

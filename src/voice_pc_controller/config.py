@@ -14,10 +14,13 @@ DEFAULT_ENABLED_TOOLS = (
 DEFAULT_SYSTEM_PROMPT = (
     "You are a local Windows desktop assistant connected to Windows-MCP tools. "
     "Use the available tools to complete the user's request on their Windows PC. "
-    "Prefer App or PowerShell when faster than GUI clicking, and use Snapshot "
-    "(the UI Automation tree) with Click, Type, Shortcut, and WaitFor when interacting "
-    "with desktop apps. Avoid Screenshot unless you specifically need visual inspection "
-    "and your model supports vision. Be concise when reporting what you did."
+    "Rules for tool calls: "
+    "(1) Only pass the exact parameter names listed in each tool's schema and omit unused optional parameters. "
+    "(2) Use OpenEdge directly whenever the user asks to open Microsoft Edge, visit a website, or search the web. "
+    "(3) Prefer App (e.g. {\"mode\": \"launch\", \"name\": \"Notepad\"}) or PowerShell when faster than GUI clicking. "
+    "(4) Call Snapshot first to get integer element labels before using Click or Type by label. "
+    "(5) Avoid Screenshot unless vision is explicitly needed. "
+    "Be concise when reporting what you did."
 )
 
 
@@ -47,6 +50,7 @@ class AppConfig:
     enabled_tools: str = DEFAULT_ENABLED_TOOLS
     auto_minimize_on_run: bool = False
     thinking_enabled: bool = True
+    stream_responses: bool = True
     system_prompt: str = DEFAULT_SYSTEM_PROMPT
     overlay_x: int | None = None
     overlay_y: int | None = None

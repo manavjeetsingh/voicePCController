@@ -7,12 +7,23 @@ import json
 import re
 import shutil
 import threading
+import time
 from collections.abc import Callable
 from contextlib import AsyncExitStack
 from pathlib import Path
 from typing import Any
 
 from voice_pc_controller.config import AppConfig
+from voice_pc_controller.local_tools import (
+    LOCAL_OLLAMA_TOOLS,
+    execute_local_tool,
+    is_local_tool,
+)
+from voice_pc_controller.tool_schemas import (
+    enrich_tool_schema,
+    normalize_tool_arguments,
+    validate_tool_arguments,
+)
 
 EventCallback = Callable[[str, dict[str, Any]], None]
 
@@ -75,7 +86,7 @@ def split_inline_think_tags(content: str, thinking: str = "") -> tuple[str, str]
 
 
 def mcp_tools_to_ollama(mcp_tools: list[Any]) -> list[dict[str, Any]]:
-    """Convert MCP Tool descriptors into Ollama's OpenAI-compatible tool schema."""
+    """Convert MCP Tool descriptors into enriched Ollama-friendly tool schemas."""
     converted: list[dict[str, Any]] = []
     for tool in mcp_tools:
         if isinstance(tool, dict):
@@ -91,17 +102,38 @@ def mcp_tools_to_ollama(mcp_tools: list[Any]) -> list[dict[str, Any]]:
             }
         if not name:
             continue
+        enriched_desc, enriched_schema = enrich_tool_schema(name, description, schema)
         converted.append(
             {
                 "type": "function",
                 "function": {
                     "name": name,
-                    "description": description,
-                    "parameters": schema,
+                    "description": enriched_desc,
+                    "parameters": enriched_schema,
                 },
             }
         )
     return converted
+
+
+def extract_eval_metrics(response: Any) -> tuple[int | None, float | None]:
+    """Extract (eval_count, tokens_per_sec) from an Ollama response/final chunk."""
+    if isinstance(response, dict):
+        eval_count = response.get("eval_count")
+        eval_duration = response.get("eval_duration")
+    else:
+        eval_count = getattr(response, "eval_count", None)
+        eval_duration = getattr(response, "eval_duration", None)
+
+    if (
+        isinstance(eval_count, int)
+        and eval_count > 0
+        and isinstance(eval_duration, (int, float))
+        and eval_duration > 0
+    ):
+        tps = eval_count / (eval_duration / 1_000_000_000.0)
+        return eval_count, tps
+    return (eval_count if isinstance(eval_count, int) and eval_count > 0 else None), None
 
 
 def parse_tool_arguments(raw_args: Any) -> dict[str, Any]:
@@ -332,7 +364,12 @@ class OllamaMCPBridge:
             session = await stack.enter_async_context(ClientSession(read, write))
             await session.initialize()
             listed = await session.list_tools()
-            self._ollama_tools = mcp_tools_to_ollama(listed.tools)
+            mcp_converted = mcp_tools_to_ollama(listed.tools)
+            mcp_names = {t["function"]["name"] for t in mcp_converted}
+            local_extras = [
+                t for t in LOCAL_OLLAMA_TOOLS if t["function"]["name"] not in mcp_names
+            ]
+            self._ollama_tools = [*local_extras, *mcp_converted]
             self._exit_stack = stack
             self._session = session
 
@@ -363,21 +400,36 @@ class OllamaMCPBridge:
         self._ollama_tools = []
         self._emit("status", state="disconnected", message="Disconnected from windows-mcp")
 
+    def _schema_for_tool(self, tool_name: str) -> dict[str, Any] | None:
+        for entry in self._ollama_tools:
+            fn = entry.get("function") or {}
+            if fn.get("name") == tool_name:
+                params = fn.get("parameters")
+                if isinstance(params, dict):
+                    return params
+        return None
+
     async def _call_ollama_turn(
         self,
         chat_client: Any,
-    ) -> tuple[str, str, list[dict[str, Any]]]:
-        """Run one Ollama chat turn (streaming when supported) and emit live thinking events."""
+        *,
+        force_non_streaming: bool = False,
+    ) -> tuple[str, str, list[dict[str, Any]], dict[str, Any]]:
+        """Run one Ollama chat turn (streaming when supported), emitting thinking & tok/s metrics."""
+        use_stream = bool(self.config.stream_responses) and not force_non_streaming
         kwargs: dict[str, Any] = {
             "model": self.config.model,
             "messages": self._messages,
             "tools": self._ollama_tools,
             "options": {"num_ctx": int(self.config.num_ctx)},
             "think": bool(self.config.thinking_enabled),
-            "stream": True,
+            "stream": use_stream,
         }
 
-        async def _invoke(call_kwargs: dict[str, Any]) -> tuple[str, str, list[dict[str, Any]]]:
+        async def _invoke(
+            call_kwargs: dict[str, Any],
+        ) -> tuple[str, str, list[dict[str, Any]], dict[str, Any]]:
+            started_at = time.monotonic()
             response = await chat_client.chat(**call_kwargs)
             if hasattr(response, "__aiter__"):
                 content_parts: list[str] = []
@@ -385,9 +437,35 @@ class OllamaMCPBridge:
                 tool_calls: list[dict[str, Any]] = []
                 thinking_started = False
                 thinking_finalized = False
+                first_token_at: float | None = None
+                last_metric_emit = 0.0
+                streamed_chunks = 0
+                eval_count: int | None = None
+                tok_per_sec: float | None = None
 
                 async for chunk in response:
                     c_delta, t_delta, calls = _extract_message_fields(chunk)
+                    now = time.monotonic()
+                    if t_delta or c_delta or calls:
+                        if first_token_at is None:
+                            first_token_at = now
+                        streamed_chunks += 1
+                        if now - last_metric_emit >= 0.25 and now > first_token_at:
+                            live_tps = streamed_chunks / (now - first_token_at)
+                            last_metric_emit = now
+                            self._emit(
+                                "metrics",
+                                tok_per_sec=live_tps,
+                                eval_count=streamed_chunks,
+                                live=True,
+                            )
+
+                    chunk_count, chunk_tps = extract_eval_metrics(chunk)
+                    if chunk_count is not None:
+                        eval_count = chunk_count
+                    if chunk_tps is not None:
+                        tok_per_sec = chunk_tps
+
                     if t_delta:
                         thinking_parts.append(t_delta)
                         if not thinking_started:
@@ -415,6 +493,21 @@ class OllamaMCPBridge:
                             )
                         tool_calls.extend(calls)
 
+                if tok_per_sec is None and streamed_chunks > 0:
+                    elapsed = max(0.001, time.monotonic() - (first_token_at or started_at))
+                    tok_per_sec = (eval_count or streamed_chunks) / elapsed
+                if eval_count is None and streamed_chunks > 0:
+                    eval_count = streamed_chunks
+
+                metrics = {"tok_per_sec": tok_per_sec, "eval_count": eval_count}
+                if tok_per_sec is not None:
+                    self._emit(
+                        "metrics",
+                        tok_per_sec=tok_per_sec,
+                        eval_count=eval_count,
+                        live=False,
+                    )
+
                 full_content = "".join(content_parts)
                 full_thinking = "".join(thinking_parts)
                 if thinking_started and not thinking_finalized:
@@ -433,11 +526,23 @@ class OllamaMCPBridge:
                         full=full_thinking.strip(),
                         short=shorten_thinking_text(full_thinking.strip()),
                     )
-                return full_content, full_thinking, tool_calls
+                return full_content, full_thinking, tool_calls, metrics
 
             # Non-streaming response fallback (e.g., custom/mocked clients)
             content, thinking, tool_calls = _extract_message_fields(response)
             content, thinking = split_inline_think_tags(content, thinking)
+            eval_count, tok_per_sec = extract_eval_metrics(response)
+            if tok_per_sec is None and eval_count:
+                elapsed = max(0.001, time.monotonic() - started_at)
+                tok_per_sec = eval_count / elapsed
+            metrics = {"tok_per_sec": tok_per_sec, "eval_count": eval_count}
+            if tok_per_sec is not None:
+                self._emit(
+                    "metrics",
+                    tok_per_sec=tok_per_sec,
+                    eval_count=eval_count,
+                    live=False,
+                )
             if thinking.strip():
                 self._emit("thinking_start")
                 self._emit("thinking_delta", delta=thinking.strip())
@@ -446,7 +551,7 @@ class OllamaMCPBridge:
                     full=thinking.strip(),
                     short=shorten_thinking_text(thinking.strip()),
                 )
-            return content, thinking, tool_calls
+            return content, thinking, tool_calls, metrics
 
         try:
             return await _invoke(kwargs)
@@ -480,8 +585,31 @@ class OllamaMCPBridge:
         self._emit("status", state="working", message=f"Thinking with {self.config.model}...")
 
         try:
+            empty_arg_warned = False
             for step in range(1, max(1, self.config.max_tool_steps) + 1):
-                content, thinking, tool_calls = await self._call_ollama_turn(chat_client)
+                content, thinking, tool_calls, metrics = await self._call_ollama_turn(chat_client)
+
+                # Some Ollama models/templates drop tool arguments when stream=True.
+                # If a streamed turn returns empty {} for a tool that requires arguments,
+                # retry that turn once with stream=False.
+                if (
+                    self.config.stream_responses
+                    and tool_calls
+                    and any(
+                        not call["function"]["arguments"]
+                        and validate_tool_arguments(
+                            call["function"]["name"],
+                            {},
+                            self._schema_for_tool(call["function"]["name"]),
+                        )
+                        is not None
+                        for call in tool_calls
+                    )
+                ):
+                    content, thinking, tool_calls, metrics = await self._call_ollama_turn(
+                        chat_client,
+                        force_non_streaming=True,
+                    )
 
                 assistant_msg: dict[str, Any] = {
                     "role": "assistant",
@@ -497,6 +625,8 @@ class OllamaMCPBridge:
                         "assistant_message",
                         content=final_text,
                         thinking=thinking.strip(),
+                        tok_per_sec=metrics.get("tok_per_sec"),
+                        eval_count=metrics.get("eval_count"),
                     )
                     self._emit(
                         "status",
@@ -511,25 +641,65 @@ class OllamaMCPBridge:
                         "assistant_message",
                         content=content.strip(),
                         thinking=thinking.strip(),
+                        tok_per_sec=metrics.get("tok_per_sec"),
+                        eval_count=metrics.get("eval_count"),
                     )
 
                 for call in tool_calls:
                     fn = call["function"]
                     fn_name = fn["name"]
-                    fn_args = fn["arguments"]
+                    tool_schema = self._schema_for_tool(fn_name)
+                    fn_args = normalize_tool_arguments(
+                        fn_name,
+                        fn["arguments"],
+                        tool_schema,
+                    )
                     self._emit("tool_call", name=fn_name, arguments=fn_args, step=step)
+
+                    validation_error = validate_tool_arguments(fn_name, fn_args, tool_schema)
+                    if validation_error:
+                        if not fn_args and not empty_arg_warned:
+                            empty_arg_warned = True
+                            self._emit(
+                                "system_message",
+                                content=(
+                                    f"Note: '{self.config.model}' sent empty arguments {{}} for {fn_name}. "
+                                    "This usually means the model's Ollama tool-call template failed to format "
+                                    "arguments (common with granite4.2). Try toggling Thinking off, updating "
+                                    "Ollama, or testing qwen3 / qwen2.5 / llama3.1."
+                                ),
+                            )
+                        self._emit(
+                            "tool_result",
+                            name=fn_name,
+                            output=validation_error,
+                            is_error=True,
+                        )
+                        self._messages.append(
+                            {
+                                "role": "tool",
+                                "tool_name": fn_name,
+                                "content": validation_error,
+                            }
+                        )
+                        continue
+
                     self._emit(
                         "status",
                         state="working",
                         message=f"Running {fn_name} (step {step})...",
                     )
                     try:
-                        tool_result = await self._session.call_tool(
-                            fn_name,
-                            arguments=fn_args,
-                        )
-                        is_error = bool(getattr(tool_result, "isError", False))
-                        output_text = extract_mcp_result_text(tool_result)
+                        if is_local_tool(fn_name):
+                            output_text = execute_local_tool(fn_name, fn_args)
+                            is_error = False
+                        else:
+                            tool_result = await self._session.call_tool(
+                                fn_name,
+                                arguments=fn_args,
+                            )
+                            is_error = bool(getattr(tool_result, "isError", False))
+                            output_text = extract_mcp_result_text(tool_result)
                     except Exception as tool_exc:
                         is_error = True
                         output_text = f"Tool execution error: {tool_exc}"

@@ -9,15 +9,28 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 from voice_pc_controller.config import AppConfig
+from voice_pc_controller.local_tools import (
+    LOCAL_OLLAMA_TOOLS,
+    build_edge_launch_command,
+    normalize_web_url,
+    open_edge,
+)
 from voice_pc_controller.mcp_bridge import (
     OllamaMCPBridge,
     build_windows_mcp_server_args,
+    extract_eval_metrics,
     extract_mcp_result_text,
     extract_ollama_model_names,
     mcp_tools_to_ollama,
     parse_tool_arguments,
     shorten_thinking_text,
     split_inline_think_tags,
+)
+from voice_pc_controller.tool_schemas import (
+    enrich_tool_schema,
+    normalize_tool_arguments,
+    simplify_property_schema,
+    validate_tool_arguments,
 )
 
 
@@ -86,12 +99,13 @@ class BridgeHelperTests(unittest.TestCase):
                 description="Launch or switch apps",
                 inputSchema={"type": "object", "properties": {"name": {"type": "string"}}},
             ),
-            {"name": "Click", "description": None, "inputSchema": None},
+            {"name": "CustomTool", "description": "Custom desc", "inputSchema": None},
         ]
         converted = mcp_tools_to_ollama(tools)
         self.assertEqual(len(converted), 2)
         self.assertEqual(converted[0]["function"]["name"], "App")
-        self.assertEqual(converted[0]["function"]["description"], "Launch or switch apps")
+        self.assertIn("Examples:", converted[0]["function"]["description"])
+        self.assertEqual(converted[1]["function"]["description"], "Custom desc")
         self.assertEqual(converted[1]["function"]["parameters"], {"type": "object", "properties": {}})
 
     def test_parse_tool_arguments(self) -> None:
@@ -170,7 +184,7 @@ class BridgeLoopTests(unittest.IsolatedAsyncioTestCase):
 
         answer = await bridge.send_prompt("Open Notepad", chat_client=fake_ollama)
         self.assertEqual(answer, "Notepad is now open.")
-        self.assertEqual(fake_session.calls, [("App", {"name": "notepad"})])
+        self.assertEqual(fake_session.calls, [("App", {"mode": "launch", "name": "notepad"})])
         event_kinds = [kind for kind, _ in events]
         self.assertIn("tool_call", event_kinds)
         self.assertIn("tool_result", event_kinds)
@@ -225,7 +239,9 @@ class BridgeLoopTests(unittest.IsolatedAsyncioTestCase):
                     "message": {
                         "role": "assistant",
                         "content": "",
-                        "tool_calls": [{"function": {"name": "App", "arguments": {}}}],
+                        "tool_calls": [
+                            {"function": {"name": "App", "arguments": {"mode": "launch", "name": "Notepad"}}}
+                        ],
                     }
                 }
             ]
@@ -305,6 +321,279 @@ class BridgeLoopTests(unittest.IsolatedAsyncioTestCase):
         cleaned, thinking = split_inline_think_tags("<think>Plan A\nPlan B</think>\nFinal answer")
         self.assertEqual(cleaned, "Final answer")
         self.assertEqual(thinking, "Plan A\nPlan B")
+
+    def test_extract_eval_metrics(self) -> None:
+        count, tps = extract_eval_metrics({"eval_count": 100, "eval_duration": 2_000_000_000})
+        self.assertEqual(count, 100)
+        self.assertAlmostEqual(tps, 50.0, places=3)
+
+        count2, tps2 = extract_eval_metrics(SimpleNamespace(eval_count=60, eval_duration=1_500_000_000))
+        self.assertEqual(count2, 60)
+        self.assertAlmostEqual(tps2, 40.0, places=3)
+
+    def test_schema_simplification_and_enrichment(self) -> None:
+        simplified = simplify_property_schema(
+            {
+                "anyOf": [
+                    {"type": "array", "items": {"type": "integer"}},
+                    {"type": "string"},
+                    {"type": "null"},
+                ],
+                "default": None,
+                "title": "Loc",
+            }
+        )
+        self.assertEqual(simplified["type"], "array")
+        self.assertEqual(simplified["items"], {"type": "integer"})
+        self.assertNotIn("anyOf", simplified)
+
+        desc, schema = enrich_tool_schema(
+            "WaitFor",
+            "short",
+            {
+                "type": "object",
+                "properties": {
+                    "condition": {"type": "string"},
+                    "use_dom": {"anyOf": [{"type": "boolean"}, {"type": "string"}]},
+                },
+            },
+        )
+        self.assertIn("window_exists", desc)
+        self.assertIn("enum", schema["properties"]["condition"])
+        self.assertEqual(schema["properties"]["use_dom"]["type"], "boolean")
+
+    def test_normalize_tool_arguments_repairs_common_llm_mistakes(self) -> None:
+        _, click_schema = enrich_tool_schema(
+            "Click",
+            "",
+            {
+                "type": "object",
+                "properties": {
+                    "loc": {"anyOf": [{"type": "array", "items": {"type": "integer"}}, {"type": "null"}]},
+                    "label": {"anyOf": [{"type": "integer"}, {"type": "null"}]},
+                    "clicks": {"type": "integer"},
+                },
+            },
+        )
+        fixed_xy = normalize_tool_arguments(
+            "Click", {"x": "120", "y": 340, "clicks": "2", "label": None, "bogus": 1}, click_schema
+        )
+        self.assertEqual(fixed_xy, {"loc": [120, 340], "clicks": 2})
+
+        fixed_label = normalize_tool_arguments("Click", {"element_id": "7"}, click_schema)
+        self.assertEqual(fixed_label, {"label": 7})
+
+        _, app_schema = enrich_tool_schema(
+            "App",
+            "",
+            {
+                "type": "object",
+                "properties": {
+                    "mode": {"type": "string"},
+                    "name": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                    "executable": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                },
+            },
+        )
+        fixed_app = normalize_tool_arguments(
+            "App",
+            {"action": "launch", "app_name": "Notepad", "executable": "ignored.exe"},
+            app_schema,
+        )
+        self.assertEqual(fixed_app, {"mode": "launch", "name": "Notepad"})
+
+        _, sc_schema = enrich_tool_schema(
+            "Shortcut",
+            "",
+            {"type": "object", "properties": {"shortcut": {"type": "string"}}},
+        )
+        self.assertEqual(
+            normalize_tool_arguments("Shortcut", {"keys": ["ctrl", "s"]}, sc_schema),
+            {"shortcut": "ctrl+s"},
+        )
+
+    async def test_bridge_normalizes_args_and_emits_tps_metrics(self) -> None:
+        events: list[tuple[str, dict]] = []
+        bridge = OllamaMCPBridge(
+            AppConfig(model="qwen3:8b"),
+            lambda kind, payload: events.append((kind, payload)),
+        )
+        fake_session = _FakeMCPSession(
+            {"App": SimpleNamespace(isError=False, content=[SimpleNamespace(type="text", text="OK")])}
+        )
+        bridge._session = fake_session
+        bridge._ollama_tools = mcp_tools_to_ollama(
+            [
+                {
+                    "name": "App",
+                    "description": "App",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "mode": {"type": "string"},
+                            "name": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                        },
+                    },
+                }
+            ]
+        )
+        fake_ollama = _FakeOllamaClient(
+            [
+                {
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {"function": {"name": "App", "arguments": {"app_name": "Notepad"}}}
+                        ],
+                    },
+                    "eval_count": 40,
+                    "eval_duration": 1_000_000_000,
+                },
+                {
+                    "message": {"role": "assistant", "content": "Opened Notepad."},
+                    "eval_count": 50,
+                    "eval_duration": 1_000_000_000,
+                },
+            ]
+        )
+
+        answer = await bridge.send_prompt("Open Notepad", chat_client=fake_ollama)
+        self.assertEqual(answer, "Opened Notepad.")
+        self.assertEqual(fake_session.calls, [("App", {"mode": "launch", "name": "Notepad"})])
+        metric_events = [p for k, p in events if k == "metrics"]
+        self.assertTrue(any(abs(p["tok_per_sec"] - 50.0) < 0.01 for p in metric_events))
+
+    async def test_stream_empty_args_retries_non_streaming_and_validates(self) -> None:
+        events: list[tuple[str, dict]] = []
+        bridge = OllamaMCPBridge(
+            AppConfig(model="granite4.2:8b", stream_responses=True),
+            lambda kind, payload: events.append((kind, payload)),
+        )
+        fake_session = _FakeMCPSession(
+            {"PowerShell": SimpleNamespace(isError=False, content=[SimpleNamespace(type="text", text="OK")])}
+        )
+        bridge._session = fake_session
+        bridge._ollama_tools = mcp_tools_to_ollama(
+            [
+                {
+                    "name": "PowerShell",
+                    "description": "PowerShell",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {"command": {"type": "string"}},
+                        "required": ["command"],
+                    },
+                }
+            ]
+        )
+
+        class _RetryClient:
+            def __init__(self) -> None:
+                self.stream_flags: list[bool] = []
+                self._turn = 0
+
+            async def chat(self, **kwargs):
+                self.stream_flags.append(bool(kwargs.get("stream")))
+                self._turn += 1
+                if self._turn == 1:
+                    # First streamed attempt drops arguments -> {}
+                    return {
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [{"function": {"name": "PowerShell", "arguments": {}}}],
+                        }
+                    }
+                if self._turn == 2:
+                    # Automatic retry with stream=False returns populated arguments
+                    return {
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {"function": {"name": "PowerShell", "arguments": {"command": "Get-Date"}}}
+                            ],
+                        }
+                    }
+                return {"message": {"role": "assistant", "content": "Done."}}
+
+        client = _RetryClient()
+        answer = await bridge.send_prompt("Check date", chat_client=client)
+        self.assertEqual(answer, "Done.")
+        self.assertEqual(client.stream_flags[:2], [True, False])
+        self.assertEqual(fake_session.calls, [("PowerShell", {"command": "Get-Date"})])
+
+    def test_validate_tool_arguments_catches_empty_app(self) -> None:
+        err = validate_tool_arguments("App", {})
+        self.assertIsNotNone(err)
+        self.assertIn("Notepad", err or "")
+        self.assertIsNone(validate_tool_arguments("App", {"mode": "launch", "name": "Notepad"}))
+
+    def test_open_edge_url_normalization_and_command_building(self) -> None:
+        self.assertEqual(normalize_web_url(url="youtube.com"), "https://youtube.com")
+        self.assertEqual(
+            normalize_web_url(url="https://github.com/cursortouch/windows-mcp"),
+            "https://github.com/cursortouch/windows-mcp",
+        )
+        self.assertEqual(
+            normalize_web_url(query="weather today"),
+            "https://www.google.com/search?q=weather+today",
+        )
+        self.assertEqual(
+            normalize_web_url(url="weather today"),
+            "https://www.google.com/search?q=weather+today",
+        )
+        self.assertIsNone(normalize_web_url())
+        with self.assertRaises(ValueError):
+            normalize_web_url(url="ftp://example.com")
+
+        cmd = build_edge_launch_command(
+            edge_executable=r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+            target_url="https://youtube.com",
+            inprivate=True,
+            new_window=True,
+            platform="win32",
+        )
+        self.assertEqual(
+            cmd,
+            [
+                r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+                "--inprivate",
+                "--new-window",
+                "https://youtube.com",
+            ],
+        )
+
+        fallback_cmd = build_edge_launch_command(
+            edge_executable=None,
+            target_url="https://google.com",
+            platform="win32",
+        )
+        self.assertEqual(fallback_cmd, ["cmd", "/c", "start", "", "msedge", "https://google.com"])
+
+    def test_open_edge_argument_aliases(self) -> None:
+        edge_schema = LOCAL_OLLAMA_TOOLS[0]["function"]["parameters"]
+        normalized = normalize_tool_arguments(
+            "OpenEdge",
+            {"website": "youtube.com", "incognito": "true", "extra": "ignored"},
+            edge_schema,
+        )
+        self.assertEqual(normalized, {"url": "youtube.com", "inprivate": True})
+
+    def test_open_edge_invokes_launcher(self) -> None:
+        launched: list[list[str]] = []
+        import voice_pc_controller.local_tools as lt
+
+        orig_find = lt.find_edge_executable
+        try:
+            lt.find_edge_executable = lambda: "/fake/msedge"
+            msg = open_edge(url="example.com", launcher=launched.append)
+        finally:
+            lt.find_edge_executable = orig_find
+
+        self.assertEqual(msg, "Opened Microsoft Edge at https://example.com.")
+        self.assertEqual(launched, [["/fake/msedge", "https://example.com"]])
 
 
 if __name__ == "__main__":
