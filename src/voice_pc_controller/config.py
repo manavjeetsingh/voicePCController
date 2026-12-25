@@ -8,7 +8,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 DEFAULT_ENABLED_TOOLS = (
-    "App,Snapshot,Click,Type,Shortcut,Scroll,WaitFor,PowerShell,FileSystem,Clipboard"
+    "App,Snapshot,Screenshot,Click,Type,Shortcut,Scroll,WaitFor,PowerShell,FileSystem,Clipboard"
 )
 
 DEFAULT_PLAYWRIGHT_TOOLS = (

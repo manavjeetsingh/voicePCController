@@ -102,6 +102,16 @@ def build_windows_mcp_server_args(config: AppConfig) -> list[str]:
     return args
 
 
+def build_windows_mcp_server_env(base_env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Build the environment for windows-mcp so host/terminal windows are not hidden."""
+    env = dict(os.environ if base_env is None else base_env)
+    # By default over stdio, windows-mcp hides every window owned by ancestor processes
+    # (our app, PowerShell, Windows Terminal, VS Code). Disable that so Snapshot/Screenshot
+    # list all desktop windows accurately.
+    env.setdefault("WINDOWS_MCP_EXCLUDE_HOST_PROCESS", "0")
+    return env
+
+
 def shorten_thinking_text(thinking: str, max_chars: int = 120) -> str:
     """Collapse multi-line thinking text into a compact single-line preview."""
     collapsed = " ".join(thinking.split())
@@ -406,6 +416,7 @@ class OllamaMCPBridge:
                 server_params = StdioServerParameters(
                     command=uv_bin,
                     args=build_windows_mcp_server_args(self.config),
+                    env=build_windows_mcp_server_env(),
                 )
                 read, write = await stack.enter_async_context(stdio_client(server_params))
 

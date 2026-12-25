@@ -12,6 +12,7 @@ from voice_pc_controller.config import AppConfig
 from voice_pc_controller.local_tools import (
     LOCAL_OLLAMA_TOOLS,
     build_edge_launch_command,
+    format_windows_list,
     normalize_web_url,
     open_edge,
 )
@@ -19,6 +20,7 @@ from voice_pc_controller.mcp_bridge import (
     OllamaMCPBridge,
     build_playwright_mcp_server_args,
     build_windows_mcp_server_args,
+    build_windows_mcp_server_env,
     extract_eval_metrics,
     extract_mcp_result_text,
     extract_ollama_model_names,
@@ -609,6 +611,39 @@ class BridgeLoopTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(msg, "Opened Microsoft Edge at https://example.com.")
         self.assertEqual(launched, [["/fake/msedge", "https://example.com"]])
+
+    def test_windows_mcp_env_includes_host_windows_and_list_windows_formatter(self) -> None:
+        env = build_windows_mcp_server_env({})
+        self.assertEqual(env["WINDOWS_MCP_EXCLUDE_HOST_PROCESS"], "0")
+
+        preserved = build_windows_mcp_server_env({"WINDOWS_MCP_EXCLUDE_HOST_PROCESS": "1"})
+        self.assertEqual(preserved["WINDOWS_MCP_EXCLUDE_HOST_PROCESS"], "1")
+
+        formatted = format_windows_list(
+            [
+                {
+                    "title": "YouTube - Microsoft Edge",
+                    "process": "msedge.exe",
+                    "pid": 1234,
+                    "status": "maximized",
+                    "is_foreground": True,
+                    "cloaked": False,
+                    "bounds": "(0,0 1920x1080)",
+                },
+                {
+                    "title": "Notepad",
+                    "process": "Notepad.exe",
+                    "pid": 5678,
+                    "status": "minimized",
+                    "is_foreground": False,
+                    "cloaked": False,
+                    "bounds": "",
+                },
+            ]
+        )
+        self.assertIn("Open Windows (2):", formatted)
+        self.assertIn("YouTube - Microsoft Edge | msedge.exe (PID 1234) | [FOCUSED, maximized]", formatted)
+        self.assertIn("Notepad | Notepad.exe (PID 5678) | [minimized]", formatted)
 
     def test_playwright_args_filtering_and_routing(self) -> None:
         cfg = AppConfig(playwright_browser="msedge")

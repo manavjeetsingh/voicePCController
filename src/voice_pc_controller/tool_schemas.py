@@ -95,6 +95,34 @@ TOOL_SCHEMA_OVERRIDES: dict[str, dict[str, Any]] = {
             },
         },
     },
+    "Screenshot": {
+        "description": (
+            "Capture a fast screenshot and list visible desktop windows without walking the UI tree. "
+            "Use ListWindows when you want every open window (including minimized/background windows), "
+            "or Snapshot when you need clickable element label IDs. "
+            'Example: {} or {"display": [0]}.'
+        ),
+        "properties": {
+            "use_annotation": {
+                "type": "boolean",
+                "description": "Draw annotation overlays (default false).",
+            },
+            "display": {
+                "type": "array",
+                "items": {"type": "integer"},
+                "description": "Optional list of 0-based monitor indices, e.g. [0]. Omit to capture all monitors.",
+            },
+            "region": {
+                "type": "array",
+                "items": {"type": "integer"},
+                "description": "Optional capture rectangle [left, top, right, bottom] in pixels.",
+            },
+            "save_path": {
+                "type": "string",
+                "description": "Optional absolute file path or directory to save the PNG screenshot.",
+            },
+        },
+    },
     "Click": {
         "description": (
             "Click the mouse at an integer UI element label from the last Snapshot (preferred) OR at screen coordinates loc=[x, y]. "
