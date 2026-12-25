@@ -17,10 +17,12 @@ from voice_pc_controller.local_tools import (
 )
 from voice_pc_controller.mcp_bridge import (
     OllamaMCPBridge,
+    build_playwright_mcp_server_args,
     build_windows_mcp_server_args,
     extract_eval_metrics,
     extract_mcp_result_text,
     extract_ollama_model_names,
+    filter_mcp_tools,
     mcp_tools_to_ollama,
     parse_tool_arguments,
     shorten_thinking_text,
@@ -31,6 +33,11 @@ from voice_pc_controller.tool_schemas import (
     normalize_tool_arguments,
     simplify_property_schema,
     validate_tool_arguments,
+)
+from voice_pc_controller.tts import (
+    SpeechEngine,
+    build_tts_command,
+    clean_text_for_speech,
 )
 
 
@@ -383,6 +390,14 @@ class BridgeLoopTests(unittest.IsolatedAsyncioTestCase):
         fixed_label = normalize_tool_arguments("Click", {"element_id": "7"}, click_schema)
         self.assertEqual(fixed_label, {"label": 7})
 
+        fixed_hash_label = normalize_tool_arguments("Click", {"target": "[#5]"}, click_schema)
+        self.assertEqual(fixed_hash_label, {"label": 5})
+
+        fixed_wrapped = normalize_tool_arguments(
+            "Click", {"arguments": {"label": "#5"}}, click_schema
+        )
+        self.assertEqual(fixed_wrapped, {"label": 5})
+
         _, app_schema = enrich_tool_schema(
             "App",
             "",
@@ -594,6 +609,140 @@ class BridgeLoopTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(msg, "Opened Microsoft Edge at https://example.com.")
         self.assertEqual(launched, [["/fake/msedge", "https://example.com"]])
+
+    def test_playwright_args_filtering_and_routing(self) -> None:
+        cfg = AppConfig(playwright_browser="msedge")
+        self.assertEqual(
+            build_playwright_mcp_server_args(cfg),
+            ["-y", "@playwright/mcp@latest", "--browser=msedge"],
+        )
+
+        raw_tools = [
+            SimpleNamespace(name="browser_navigate"),
+            SimpleNamespace(name="browser_click"),
+            SimpleNamespace(name="browser_console_messages"),
+        ]
+        filtered = filter_mcp_tools(raw_tools, "browser_navigate, browser_click")
+        self.assertEqual([t.name for t in filtered], ["browser_navigate", "browser_click"])
+        self.assertEqual(len(filter_mcp_tools(raw_tools, "")), 3)
+
+        # Playwright tool argument normalization (bare domain + aliases)
+        nav_schema = {
+            "type": "object",
+            "properties": {"url": {"type": "string"}},
+            "required": ["url"],
+        }
+        self.assertEqual(
+            normalize_tool_arguments("browser_navigate", {"website": "youtube.com"}, nav_schema),
+            {"url": "https://youtube.com"},
+        )
+
+        # Click accepts either loc or label even though schema marks label required
+        _, click_schema = enrich_tool_schema(
+            "Click",
+            "",
+            {
+                "type": "object",
+                "properties": {
+                    "label": {"anyOf": [{"type": "integer"}, {"type": "null"}]},
+                    "loc": {"anyOf": [{"type": "array", "items": {"type": "integer"}}, {"type": "null"}]},
+                },
+            },
+        )
+        self.assertEqual(click_schema.get("required"), ["label"])
+        self.assertIsNone(validate_tool_arguments("Click", {"loc": [100, 200]}, click_schema))
+        self.assertIsNone(validate_tool_arguments("Click", {"label": 5}, click_schema))
+        self.assertIsNotNone(validate_tool_arguments("Click", {}, click_schema))
+
+    async def test_bridge_routes_playwright_calls_to_playwright_session(self) -> None:
+        events: list[tuple[str, dict]] = []
+        bridge = OllamaMCPBridge(
+            AppConfig(model="qwen3:8b"),
+            lambda kind, payload: events.append((kind, payload)),
+        )
+        win_session = _FakeMCPSession({})
+        pw_session = _FakeMCPSession(
+            {
+                "browser_navigate": SimpleNamespace(
+                    isError=False,
+                    content=[SimpleNamespace(type="text", text="Navigated to https://youtube.com")],
+                )
+            }
+        )
+        bridge._session = win_session
+        bridge._playwright_session = pw_session
+        bridge._tool_routes = {"browser_navigate": "playwright"}
+        bridge._ollama_tools = mcp_tools_to_ollama(
+            [
+                {
+                    "name": "browser_navigate",
+                    "description": "Navigate to URL",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {"url": {"type": "string"}},
+                        "required": ["url"],
+                    },
+                }
+            ]
+        )
+        fake_ollama = _FakeOllamaClient(
+            [
+                {
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {"function": {"name": "browser_navigate", "arguments": {"url": "youtube.com"}}}
+                        ],
+                    }
+                },
+                {"message": {"role": "assistant", "content": "Opened YouTube in Edge."}},
+            ]
+        )
+
+        answer = await bridge.send_prompt("Open YouTube", chat_client=fake_ollama)
+        self.assertEqual(answer, "Opened YouTube in Edge.")
+        self.assertEqual(pw_session.calls, [("browser_navigate", {"url": "https://youtube.com"})])
+        self.assertEqual(win_session.calls, [])
+
+
+class TTSTests(unittest.TestCase):
+    def test_clean_text_for_speech_strips_markdown_and_code(self) -> None:
+        raw = "**Done!** Opened [YouTube](https://youtube.com) with `OpenEdge`.\n```python\nprint(1)\n```"
+        cleaned = clean_text_for_speech(raw)
+        self.assertEqual(cleaned, "Done! Opened YouTube with OpenEdge.")
+
+    def test_build_tts_command_windows(self) -> None:
+        built = build_tts_command(rate=2, platform="win32")
+        self.assertIsNotNone(built)
+        argv, uses_stdin = built
+        self.assertTrue(uses_stdin)
+        self.assertEqual(argv[0], "powershell.exe")
+        self.assertIn("System.Speech", argv[-1])
+        self.assertIn("$s.Rate = 2", argv[-1])
+
+    def test_speech_engine_speaks_when_enabled_and_skips_when_disabled(self) -> None:
+        import threading
+
+        spoken: list[tuple[str, int]] = []
+        flag = threading.Event()
+
+        def _fake_speaker(text: str, rate: int) -> None:
+            spoken.append((text, rate))
+            flag.set()
+
+        engine = SpeechEngine(enabled=True, rate=3, speaker_fn=_fake_speaker)
+        try:
+            engine.speak("**Hello** world")
+            self.assertTrue(flag.wait(timeout=2.0))
+            self.assertEqual(spoken, [("Hello world", 3)])
+
+            engine.set_enabled(False)
+            engine.speak("Should not be spoken")
+            engine.shutdown()
+            self.assertEqual(len(spoken), 1)
+        finally:
+            engine.shutdown()
 
 
 if __name__ == "__main__":

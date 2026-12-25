@@ -11,6 +11,7 @@ from typing import Any
 from voice_pc_controller.config import AppConfig
 from voice_pc_controller.mcp_bridge import AgentRuntime
 from voice_pc_controller.overlay import TouchOverlay
+from voice_pc_controller.tts import SpeechEngine
 
 BG_DARK = "#0F172A"
 BG_PANEL = "#1E293B"
@@ -36,7 +37,7 @@ class SettingsDialog(tk.Toplevel):
         self.transient(parent)
         self.grab_set()
         self.resizable(True, True)
-        self.geometry("620x560")
+        self.geometry("640x650")
 
         self._config = config
         self._on_save = on_save
@@ -54,7 +55,9 @@ class SettingsDialog(tk.Toplevel):
             ("windows_mcp_dir", "windows-mcp Folder", config.windows_mcp_dir),
             ("mcp_http_url", "MCP HTTP URL (if HTTP)", config.mcp_http_url),
             ("mcp_auth_key", "MCP Auth Key (optional)", config.mcp_auth_key),
-            ("enabled_tools", "Enabled Tools CSV (blank=all)", config.enabled_tools),
+            ("enabled_tools", "Windows Tools CSV (blank=all)", config.enabled_tools),
+            ("playwright_enabled_tools", "Playwright Tools CSV (blank=all)", config.playwright_enabled_tools),
+            ("tts_rate", "Speech Rate (-10 to 10)", str(config.tts_rate)),
         ]
 
         row = 0
@@ -103,6 +106,43 @@ class SettingsDialog(tk.Toplevel):
             font=(font_family, 10),
         )
         transport_box.grid(row=row, column=1, sticky="ew", pady=(0, 8))
+        row += 1
+
+        tk.Label(
+            container,
+            text="Playwright MCP",
+            bg=BG_DARK,
+            fg=FG_PRIMARY,
+            font=(font_family, 10),
+            anchor="w",
+        ).grid(row=row, column=0, sticky="w", pady=(0, 8), padx=(0, 12))
+
+        pw_row = tk.Frame(container, bg=BG_DARK)
+        pw_row.grid(row=row, column=1, sticky="ew", pady=(0, 8))
+
+        self._playwright_enabled_var = tk.BooleanVar(value=config.playwright_enabled)
+        tk.Checkbutton(
+            pw_row,
+            text="Enable",
+            variable=self._playwright_enabled_var,
+            bg=BG_DARK,
+            fg=FG_PRIMARY,
+            activebackground=BG_DARK,
+            activeforeground=FG_PRIMARY,
+            selectcolor=BG_PANEL,
+            font=(font_family, 10),
+            cursor="hand2",
+        ).pack(side=tk.LEFT, padx=(0, 10))
+
+        self._playwright_browser_var = tk.StringVar(value=config.playwright_browser)
+        ttk.Combobox(
+            pw_row,
+            textvariable=self._playwright_browser_var,
+            values=["msedge", "chrome", "chromium", "firefox"],
+            state="readonly",
+            width=14,
+            font=(font_family, 10),
+        ).pack(side=tk.LEFT)
         row += 1
 
         tk.Label(
@@ -170,10 +210,11 @@ class SettingsDialog(tk.Toplevel):
         try:
             num_ctx = max(2048, int(self._vars["num_ctx"].get().strip()))
             max_steps = max(1, int(self._vars["max_tool_steps"].get().strip()))
+            tts_rate = max(-10, min(10, int(self._vars["tts_rate"].get().strip())))
         except ValueError:
             messagebox.showerror(
                 "Invalid Number",
-                "Context Length and Max Tool Steps must be valid integers.",
+                "Context Length, Max Tool Steps, and Speech Rate must be valid integers.",
                 parent=self,
             )
             return
@@ -188,8 +229,13 @@ class SettingsDialog(tk.Toplevel):
             mcp_auth_key=self._vars["mcp_auth_key"].get().strip(),
             windows_mcp_dir=self._vars["windows_mcp_dir"].get().strip(),
             enabled_tools=self._vars["enabled_tools"].get().strip(),
+            playwright_enabled=bool(self._playwright_enabled_var.get()),
+            playwright_browser=self._playwright_browser_var.get().strip() or "msedge",
+            playwright_enabled_tools=self._vars["playwright_enabled_tools"].get().strip(),
             auto_minimize_on_run=self._config.auto_minimize_on_run,
             thinking_enabled=self._config.thinking_enabled,
+            tts_enabled=self._config.tts_enabled,
+            tts_rate=tts_rate,
             stream_responses=self._config.stream_responses,
             system_prompt=self._prompt_text.get("1.0", tk.END).strip(),
             overlay_x=self._config.overlay_x,
@@ -231,6 +277,10 @@ class ControllerApp:
             initial_y=self.config.overlay_y,
         )
 
+        self.tts = SpeechEngine(
+            enabled=self.config.tts_enabled,
+            rate=self.config.tts_rate,
+        )
         self.runtime = AgentRuntime(self.config, self._on_runtime_event)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self.root.bind("<Unmap>", self._on_main_unmap)
@@ -353,6 +403,21 @@ class ControllerApp:
             font_size=9,
         ).grid(row=0, column=2, padx=(0, 8))
 
+        self._tts_var = tk.BooleanVar(value=self.config.tts_enabled)
+        tk.Checkbutton(
+            toolbar,
+            text="Speak",
+            variable=self._tts_var,
+            command=self._on_tts_toggled,
+            bg=BG_DARK,
+            fg=FG_PRIMARY,
+            activebackground=BG_DARK,
+            activeforeground=FG_PRIMARY,
+            selectcolor=BG_PANEL,
+            font=(self._font_family, 9),
+            cursor="hand2",
+        ).grid(row=0, column=3, sticky="e", padx=(0, 6))
+
         self._thinking_var = tk.BooleanVar(value=self.config.thinking_enabled)
         tk.Checkbutton(
             toolbar,
@@ -366,7 +431,7 @@ class ControllerApp:
             selectcolor=BG_PANEL,
             font=(self._font_family, 9),
             cursor="hand2",
-        ).grid(row=0, column=3, sticky="e", padx=(0, 6))
+        ).grid(row=0, column=4, sticky="e", padx=(0, 6))
 
         self._auto_min_var = tk.BooleanVar(value=self.config.auto_minimize_on_run)
         tk.Checkbutton(
@@ -381,7 +446,7 @@ class ControllerApp:
             selectcolor=BG_PANEL,
             font=(self._font_family, 9),
             cursor="hand2",
-        ).grid(row=0, column=4, sticky="e")
+        ).grid(row=0, column=5, sticky="e")
 
         # Row 2: Two independently resizable halves (Upper = Responses, Lower = Text Field)
         self._paned = tk.PanedWindow(
@@ -674,6 +739,7 @@ class ControllerApp:
             return
 
         self._sync_model_from_ui()
+        self.tts.stop()
         self._input_box.delete("1.0", tk.END)
         self._append_log([("You\n", "user_label"), (f"{text}\n\n", "user_body")])
         self._set_working(True)
@@ -684,9 +750,11 @@ class ControllerApp:
         self.runtime.send_prompt(text)
 
     def _stop_generation(self) -> None:
+        self.tts.stop()
         self.runtime.stop_active()
 
     def _clear_chat(self) -> None:
+        self.tts.stop()
         self.runtime.clear_history()
         self._active_think_tag = None
         self._think_blocks.clear()
@@ -704,6 +772,11 @@ class ControllerApp:
 
     def _on_model_changed(self, _event: Any = None) -> None:
         self._sync_model_from_ui()
+
+    def _on_tts_toggled(self) -> None:
+        self.config.tts_enabled = bool(self._tts_var.get())
+        self.config.save()
+        self.tts.set_enabled(self.config.tts_enabled)
 
     def _on_thinking_toggled(self) -> None:
         self.config.thinking_enabled = bool(self._thinking_var.get())
@@ -730,10 +803,14 @@ class ControllerApp:
             or updated.mcp_http_url != self.config.mcp_http_url
             or updated.mcp_auth_key != self.config.mcp_auth_key
             or updated.enabled_tools != self.config.enabled_tools
+            or updated.playwright_enabled != self.config.playwright_enabled
+            or updated.playwright_browser != self.config.playwright_browser
+            or updated.playwright_enabled_tools != self.config.playwright_enabled_tools
         )
         host_changed = updated.ollama_host != self.config.ollama_host
         self.config = updated
         self.config.save()
+        self.tts.set_rate(self.config.tts_rate)
         self.runtime.update_config(self.config)
         self._append_system("Settings saved.")
         if host_changed:
@@ -800,7 +877,14 @@ class ControllerApp:
 
             if state in {"connected", "idle"}:
                 count = payload.get("tool_count", self.runtime.bridge.tool_count)
-                self._status_dot.configure(text=f"● MCP ({count} tools)", fg=SUCCESS)
+                has_pw = payload.get(
+                    "playwright_connected",
+                    self.runtime.bridge.playwright_connected,
+                )
+                label = (
+                    f"● MCP + Edge ({count} tools)" if has_pw else f"● MCP ({count} tools)"
+                )
+                self._status_dot.configure(text=label, fg=SUCCESS)
                 self._set_working(False)
             elif state == "working":
                 self._status_dot.configure(text="● Running...", fg=WARNING)
@@ -877,6 +961,7 @@ class ControllerApp:
                     (f"{content}\n\n", "assistant_body"),
                 ]
             )
+            self.tts.speak(content)
 
         elif event_type == "system_message":
             if self._active_think_tag:
@@ -974,6 +1059,7 @@ class ControllerApp:
 
     def _on_close(self) -> None:
         self._sync_model_from_ui()
+        self.tts.shutdown()
         self.overlay.destroy()
         self.runtime.shutdown()
         self.root.destroy()

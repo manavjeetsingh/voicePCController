@@ -10,7 +10,8 @@ $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
 $candidates = @(
     (Join-Path $env:USERPROFILE '.local\bin'),
     (Join-Path $env:USERPROFILE '.cargo\bin'),
-    (Join-Path $env:LOCALAPPDATA 'Programs\Ollama')
+    (Join-Path $env:LOCALAPPDATA 'Programs\Ollama'),
+    (Join-Path $env:ProgramFiles 'nodejs')
 )
 if ($machinePath) { $candidates += ($machinePath -split ';') }
 if ($userPath) { $candidates += ($userPath -split ';') }

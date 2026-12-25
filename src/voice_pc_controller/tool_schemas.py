@@ -97,10 +97,11 @@ TOOL_SCHEMA_OVERRIDES: dict[str, dict[str, Any]] = {
     },
     "Click": {
         "description": (
-            "Click the mouse at screen coordinates loc=[x, y] OR at an integer UI element label from the last Snapshot. "
-            "Provide EITHER 'label' OR 'loc' (not neither). "
+            "Click the mouse at an integer UI element label from the last Snapshot (preferred) OR at screen coordinates loc=[x, y]. "
+            "Provide EITHER 'label' OR 'loc'. "
             'Examples: {"label": 12} or {"loc": [500, 300], "button": "left", "clicks": 1}.'
         ),
+        "required": ["label"],
         "properties": {
             "loc": {
                 "type": "array",
@@ -129,6 +130,7 @@ TOOL_SCHEMA_OVERRIDES: dict[str, dict[str, Any]] = {
             'Examples: {"label": 5, "text": "Hello world", "press_enter": true} or '
             '{"loc": [400, 300], "text": "search query", "clear": true, "press_enter": true}.'
         ),
+        "required": ["label", "text"],
         "properties": {
             "text": {
                 "type": "string",
@@ -225,6 +227,7 @@ TOOL_SCHEMA_OVERRIDES: dict[str, dict[str, Any]] = {
             'Examples: {"shortcut": "ctrl+c"}, {"shortcut": "ctrl+s"}, {"shortcut": "alt+f4"}, '
             '{"shortcut": "win+d"}, {"shortcut": "enter"}.'
         ),
+        "required": ["shortcut"],
         "properties": {
             "shortcut": {
                 "type": "string",
@@ -234,6 +237,7 @@ TOOL_SCHEMA_OVERRIDES: dict[str, dict[str, Any]] = {
     },
     "Wait": {
         "description": 'Pause execution for a number of seconds. Example: {"duration": 2}.',
+        "required": ["duration"],
         "properties": {
             "duration": {
                 "type": "number",
@@ -247,6 +251,7 @@ TOOL_SCHEMA_OVERRIDES: dict[str, dict[str, Any]] = {
             'Examples: {"condition": "window_exists", "window_name": "Notepad", "timeout": 10}, '
             '{"condition": "text_exists", "text": "Saved", "timeout": 10}.'
         ),
+        "required": ["condition"],
         "properties": {
             "condition": {
                 "type": "string",
@@ -288,6 +293,7 @@ TOOL_SCHEMA_OVERRIDES: dict[str, dict[str, Any]] = {
             "Execute a Windows PowerShell command and return its output and exit status code. "
             'Example: {"command": "Get-Date"} or {"command": "Start-Process notepad"}.'
         ),
+        "required": ["command"],
         "properties": {
             "command": {
                 "type": "string",
@@ -311,6 +317,7 @@ TOOL_SCHEMA_OVERRIDES: dict[str, dict[str, Any]] = {
             'list -> {"mode": "list", "path": "C:\\\\Users\\\\me\\\\Desktop"}; '
             'search -> {"mode": "search", "path": "C:\\\\Users\\\\me\\\\Documents", "pattern": "*.pdf"}.'
         ),
+        "required": ["mode", "path"],
         "properties": {
             "mode": {
                 "type": "string",
@@ -364,6 +371,7 @@ TOOL_SCHEMA_OVERRIDES: dict[str, dict[str, Any]] = {
             "Read or write the Windows clipboard. "
             'Examples: read -> {"mode": "get"}; write -> {"mode": "set", "text": "hello world"}.'
         ),
+        "required": ["mode"],
         "properties": {
             "mode": {
                 "type": "string",
@@ -401,6 +409,12 @@ _ARGUMENT_ALIASES: dict[str, dict[str, str]] = {
         "location": "loc",
         "element": "label",
         "element_id": "label",
+        "element_label": "label",
+        "label_id": "label",
+        "node": "label",
+        "node_id": "label",
+        "button_id": "label",
+        "target": "label",
         "id": "label",
         "index": "label",
         "click_count": "clicks",
@@ -501,6 +515,27 @@ _ARGUMENT_ALIASES: dict[str, dict[str, str]] = {
         "private": "inprivate",
         "incognito": "inprivate",
     },
+    "browser_navigate": {
+        "website": "url",
+        "site": "url",
+        "link": "url",
+        "address": "url",
+    },
+    "browser_click": {
+        "element_ref": "ref",
+        "id": "ref",
+        "label": "ref",
+        "target": "element",
+    },
+    "browser_type": {
+        "element_ref": "ref",
+        "id": "ref",
+        "label": "ref",
+        "value": "text",
+        "input": "text",
+        "press_enter": "submit",
+        "enter": "submit",
+    },
 }
 
 
@@ -597,7 +632,10 @@ def validate_tool_arguments(
                 f'Invalid arguments for {tool_name}: provide either "label" (integer from Snapshot) '
                 'or "loc" ([x, y]), e.g. {"label": 5}.'
             )
-    required = (tool_schema or {}).get("required") or []
+    required = list((tool_schema or {}).get("required") or [])
+    if tool_name in {"Click", "Type", "Move"} and "loc" in args and "label" in required:
+        # Either `label` or `loc` satisfies target selection.
+        required.remove("label")
     missing = [key for key in required if key not in args or args[key] == ""]
     if missing:
         example_desc = (TOOL_SCHEMA_OVERRIDES.get(tool_name) or {}).get("description", "")
@@ -631,8 +669,9 @@ def _coerce_value(value: Any, prop_schema: dict[str, Any]) -> Any:
         if isinstance(value, float) and value.is_integer():
             return int(value)
         if isinstance(value, str):
+            stripped = value.strip("[]# \t\r\n")
             try:
-                return int(value.strip())
+                return int(stripped)
             except ValueError:
                 return value
         return value
@@ -687,6 +726,17 @@ def normalize_tool_arguments(
     args = dict(raw_args)
     props = (tool_schema or {}).get("properties") or {}
 
+    # 0. Unwrap double-wrapped argument dicts like {"arguments": {"label": 5}} or {"parameters": {...}}
+    for wrapper_key in ("arguments", "parameters", "params", "args"):
+        if (
+            len(args) == 1
+            and wrapper_key in args
+            and wrapper_key not in props
+            and isinstance(args[wrapper_key], dict)
+        ):
+            args = dict(args[wrapper_key])
+            break
+
     # 1. Combine separate x/y arguments into loc=[x, y] for pointer tools
     if "loc" in props and "loc" not in args and "x" in args and "y" in args:
         try:
@@ -720,6 +770,12 @@ def normalize_tool_arguments(
     # 4. Special case: Shortcut given as a list like ["ctrl", "c"] -> "ctrl+c"
     if tool_name == "Shortcut" and isinstance(args.get("shortcut"), list):
         args["shortcut"] = "+".join(str(k).strip() for k in args["shortcut"] if str(k).strip())
+
+    # 4b. Special case: browser_navigate with bare domain like "youtube.com" -> "https://youtube.com"
+    if tool_name == "browser_navigate" and isinstance(args.get("url"), str):
+        raw_url = args["url"].strip()
+        if raw_url and "://" not in raw_url and not raw_url.lower().startswith("about:"):
+            args["url"] = f"https://{raw_url}"
 
     # 5. Drop None values and unknown keys (if schema is known), and coerce types
     normalized: dict[str, Any] = {}

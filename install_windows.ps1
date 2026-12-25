@@ -54,7 +54,8 @@ function Refresh-UserPath {
     $candidates = @(
         (Join-Path $env:USERPROFILE '.local\bin'),
         (Join-Path $env:USERPROFILE '.cargo\bin'),
-        (Join-Path $env:LOCALAPPDATA 'Programs\Ollama')
+        (Join-Path $env:LOCALAPPDATA 'Programs\Ollama'),
+        (Join-Path $env:ProgramFiles 'nodejs')
     )
     if ($machinePath) { $candidates += ($machinePath -split ';') }
     if ($userPath) { $candidates += ($userPath -split ';') }
@@ -177,6 +178,34 @@ Invoke-Native -FilePath 'uv' -Arguments @('--directory', $ScriptDir, 'sync', '--
 
 Write-Host 'Installing windows-mcp dependencies (this may take a minute on first run)...'
 Invoke-Native -FilePath 'uv' -Arguments @('--directory', $WindowsMcpDir, 'sync', '--python', '3.14') | Out-Null
+
+# Step 3b: Ensure Node.js (npx) is installed and pre-cache @playwright/mcp for Edge browser clicking
+Write-Host "`n[3b/5] Checking Node.js and Playwright MCP (@playwright/mcp)..." -ForegroundColor Yellow
+Refresh-UserPath
+if (-not (Get-Command npx -ErrorAction SilentlyContinue)) {
+    if (Get-Command winget -ErrorAction SilentlyContinue) {
+        Write-Host 'Node.js not found. Attempting installation via winget...'
+        $nodeCode = Invoke-Native -FilePath 'winget' -Arguments @(
+            'install', '--id', 'OpenJS.NodeJS.LTS', '-e',
+            '--accept-package-agreements', '--accept-source-agreements'
+        ) -AllowFailure
+        Refresh-UserPath
+        if ($nodeCode -ne 0 -or -not (Get-Command npx -ErrorAction SilentlyContinue)) {
+            Write-Warning 'Could not automatically install Node.js. Install Node.js LTS from https://nodejs.org to enable Playwright MCP.'
+        }
+    }
+    else {
+        Write-Warning 'Node.js (npx) is not installed. Install Node.js LTS from https://nodejs.org to enable Playwright MCP.'
+    }
+}
+
+if (Get-Command npx -ErrorAction SilentlyContinue) {
+    Write-Host 'Pre-caching @playwright/mcp@latest...'
+    $pwCode = Invoke-Native -FilePath 'npx' -Arguments @('-y', '@playwright/mcp@latest', '--version') -AllowFailure
+    if ($pwCode -ne 0) {
+        Write-Warning 'Could not pre-cache @playwright/mcp right now; it will download on first launch.'
+    }
+}
 
 # Step 4: Check Ollama & let the user pick from installed local models
 Write-Host "`n[4/5] Checking available Ollama models..." -ForegroundColor Yellow

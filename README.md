@@ -4,10 +4,11 @@ A lightweight desktop chat app that connects a **local Ollama LLM** to [`windows
 
 ## Features
 
-- **Text-box chat UI** (`Enter` to send, `Shift+Enter` for a new line) with live tool-call activity logs and a **Stop** button.
+- **Text-box chat UI** split into two independently resizable halves (upper **Model Responses**, lower **Your Prompt**) with live **Thinking** toggle, **tokens/sec** speed readout, tool-call logs, and a **Stop** button.
+- **Playwright MCP (Microsoft Edge) + Windows-MCP**: uses Microsoft's `@playwright/mcp --browser=msedge` for navigating, reading, clicking, and typing inside websites, alongside `windows-mcp` for desktop apps, files, and PowerShell.
 - **Floating touch overlay (`AI` button)**: stays on top of all windows, can be dragged anywhere on screen (position is remembered), pulses amber while the LLM is running tools, and restores/focuses the app with a single tap.
 - **Auto-minimize while running** (optional toggle) so `windows-mcp` has an unobstructed desktop while executing commands.
-- **Built-in Ollama + MCP Settings**: auto-detects installed Ollama models, configures `num_ctx`, enabled `--tools`, and supports both `stdio` (default, launches the local `windows-mcp` submodule automatically) and `streamable-http`.
+- **Built-in Ollama + MCP Settings**: auto-detects installed Ollama models, configures `num_ctx`, enabled tools, Playwright browser (`msedge`/`chrome`/`chromium`/`firefox`), and supports both `stdio` and `streamable-http`.
 
 ## Prerequisites (Windows 10 / 11)
 

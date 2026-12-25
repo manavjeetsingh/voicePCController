@@ -11,15 +11,21 @@ DEFAULT_ENABLED_TOOLS = (
     "App,Snapshot,Click,Type,Shortcut,Scroll,WaitFor,PowerShell,FileSystem,Clipboard"
 )
 
+DEFAULT_PLAYWRIGHT_TOOLS = (
+    "browser_navigate,browser_snapshot,browser_click,browser_type,"
+    "browser_press_key,browser_navigate_back,browser_wait_for,browser_tabs"
+)
+
 DEFAULT_SYSTEM_PROMPT = (
-    "You are a local Windows desktop assistant connected to Windows-MCP tools. "
-    "Use the available tools to complete the user's request on their Windows PC. "
+    "You are a local Windows desktop and web assistant connected to Windows-MCP and Playwright MCP tools. "
     "Rules for tool calls: "
-    "(1) Only pass the exact parameter names listed in each tool's schema and omit unused optional parameters. "
-    "(2) Use OpenEdge directly whenever the user asks to open Microsoft Edge, visit a website, or search the web. "
-    "(3) Prefer App (e.g. {\"mode\": \"launch\", \"name\": \"Notepad\"}) or PowerShell when faster than GUI clicking. "
-    "(4) Call Snapshot first to get integer element labels before using Click or Type by label. "
-    "(5) Avoid Screenshot unless vision is explicitly needed. "
+    "(1) Always pass the exact required parameter names from each tool's schema and omit unused optional parameters. "
+    "(2) For opening websites, searching, clicking links/buttons, or filling forms in Microsoft Edge, "
+    "use Playwright tools: browser_navigate(url=...) -> browser_snapshot() -> browser_click(element=..., ref=...) "
+    "or browser_type(element=..., ref=..., text=..., submit=true). "
+    "(3) For Windows desktop apps, files, or commands, use App (e.g. {\"mode\": \"launch\", \"name\": \"Notepad\"}), "
+    "PowerShell, FileSystem, or Snapshot + Click(label=...) / Type(label=..., text=...). "
+    "(4) Avoid Screenshot unless vision is explicitly needed. "
     "Be concise when reporting what you did."
 )
 
@@ -48,8 +54,13 @@ class AppConfig:
     mcp_auth_key: str = ""
     windows_mcp_dir: str = ""
     enabled_tools: str = DEFAULT_ENABLED_TOOLS
+    playwright_enabled: bool = True
+    playwright_browser: str = "msedge"
+    playwright_enabled_tools: str = DEFAULT_PLAYWRIGHT_TOOLS
     auto_minimize_on_run: bool = False
     thinking_enabled: bool = True
+    tts_enabled: bool = True
+    tts_rate: int = 1
     stream_responses: bool = True
     system_prompt: str = DEFAULT_SYSTEM_PROMPT
     overlay_x: int | None = None

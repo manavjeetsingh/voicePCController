@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 import shutil
+import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import AsyncExitStack
 from pathlib import Path
 from typing import Any
@@ -44,6 +46,45 @@ def find_uv_executable() -> str | None:
         if candidate.is_file():
             return str(candidate)
     return None
+
+
+def find_npx_executable() -> str | None:
+    """Locate `npx` (for @playwright/mcp) on PATH or in standard Windows Node.js directories."""
+    names = ("npx.cmd", "npx") if sys.platform == "win32" else ("npx",)
+    for name in names:
+        found = shutil.which(name)
+        if found:
+            return found
+
+    if sys.platform == "win32":
+        program_files = os.environ.get("PROGRAMFILES", r"C:\Program Files")
+        program_files_x86 = os.environ.get("PROGRAMFILES(X86)", r"C:\Program Files (x86)")
+        for candidate in (
+            Path(program_files) / "nodejs" / "npx.cmd",
+            Path(program_files_x86) / "nodejs" / "npx.cmd",
+        ):
+            if candidate.is_file():
+                return str(candidate)
+    return None
+
+
+def build_playwright_mcp_server_args(config: AppConfig) -> list[str]:
+    """Build the `npx` argument list to launch @playwright/mcp over stdio."""
+    browser = (config.playwright_browser or "msedge").strip() or "msedge"
+    return ["-y", "@playwright/mcp@latest", f"--browser={browser}"]
+
+
+def filter_mcp_tools(mcp_tools: list[Any], enabled_csv: str) -> list[Any]:
+    """Filter an MCP tool list by a comma-separated allowlist (blank keeps all)."""
+    allow = {item.strip().lower() for item in enabled_csv.split(",") if item.strip()}
+    if not allow:
+        return list(mcp_tools)
+    filtered: list[Any] = []
+    for tool in mcp_tools:
+        name = tool.get("name", "") if isinstance(tool, dict) else getattr(tool, "name", "")
+        if str(name).lower() in allow:
+            filtered.append(tool)
+    return filtered
 
 
 def build_windows_mcp_server_args(config: AppConfig) -> list[str]:
@@ -140,8 +181,8 @@ def parse_tool_arguments(raw_args: Any) -> dict[str, Any]:
     """Normalize tool arguments returned by Ollama into a dict."""
     if raw_args is None:
         return {}
-    if isinstance(raw_args, dict):
-        return raw_args
+    if isinstance(raw_args, Mapping):
+        return dict(raw_args)
     if isinstance(raw_args, str):
         text = raw_args.strip()
         if not text:
@@ -263,7 +304,10 @@ class OllamaMCPBridge:
         self.config = config
         self._on_event = on_event
         self._exit_stack: AsyncExitStack | None = None
+        self._playwright_stack: AsyncExitStack | None = None
         self._session: Any | None = None
+        self._playwright_session: Any | None = None
+        self._tool_routes: dict[str, str] = {}
         self._ollama_tools: list[dict[str, Any]] = []
         self._messages: list[dict[str, Any]] = []
         self._reset_messages()
@@ -271,6 +315,10 @@ class OllamaMCPBridge:
     @property
     def is_connected(self) -> bool:
         return self._session is not None
+
+    @property
+    def playwright_connected(self) -> bool:
+        return self._playwright_session is not None
 
     @property
     def tool_count(self) -> int:
@@ -364,20 +412,57 @@ class OllamaMCPBridge:
             session = await stack.enter_async_context(ClientSession(read, write))
             await session.initialize()
             listed = await session.list_tools()
-            mcp_converted = mcp_tools_to_ollama(listed.tools)
-            mcp_names = {t["function"]["name"] for t in mcp_converted}
-            local_extras = [
-                t for t in LOCAL_OLLAMA_TOOLS if t["function"]["name"] not in mcp_names
-            ]
-            self._ollama_tools = [*local_extras, *mcp_converted]
+            win_converted = mcp_tools_to_ollama(listed.tools)
             self._exit_stack = stack
             self._session = session
+
+            routes: dict[str, str] = {}
+            all_tools: list[dict[str, Any]] = []
+            seen_names: set[str] = set()
+
+            for entry in win_converted:
+                tname = entry["function"]["name"]
+                seen_names.add(tname)
+                routes[tname] = "windows-mcp"
+                all_tools.append(entry)
+
+            pw_tool_count = 0
+            if self.config.playwright_enabled:
+                pw_tools = await self._connect_playwright()
+                for entry in pw_tools:
+                    tname = entry["function"]["name"]
+                    if tname not in seen_names:
+                        seen_names.add(tname)
+                        routes[tname] = "playwright"
+                        all_tools.append(entry)
+                        pw_tool_count += 1
+
+            for entry in LOCAL_OLLAMA_TOOLS:
+                tname = entry["function"]["name"]
+                if tname not in seen_names:
+                    seen_names.add(tname)
+                    routes[tname] = "local"
+                    all_tools.append(entry)
+
+            self._tool_routes = routes
+            self._ollama_tools = all_tools
+
+            if pw_tool_count > 0:
+                status_msg = (
+                    f"Connected: windows-mcp ({len(win_converted)}) + "
+                    f"Playwright ({pw_tool_count})"
+                )
+            else:
+                status_msg = f"Connected to windows-mcp ({len(self._ollama_tools)} tools)"
 
             self._emit(
                 "status",
                 state="connected",
-                message=f"Connected to windows-mcp ({len(self._ollama_tools)} tools)",
+                message=status_msg,
                 tool_count=len(self._ollama_tools),
+                playwright_connected=pw_tool_count > 0,
+                playwright_tool_count=pw_tool_count,
+                windows_tool_count=len(win_converted),
             )
             return len(self._ollama_tools)
         except Exception as exc:
@@ -385,11 +470,69 @@ class OllamaMCPBridge:
             self._exit_stack = None
             self._session = None
             self._ollama_tools = []
+            self._tool_routes = {}
             self._emit("status", state="error", message=f"MCP connection failed: {exc}")
             self._emit("error", content=f"Failed to connect to windows-mcp: {exc}")
             raise
 
+    async def _connect_playwright(self) -> list[dict[str, Any]]:
+        """Connect to @playwright/mcp in a separate exit stack so failures never block windows-mcp."""
+        npx_bin = find_npx_executable()
+        if not npx_bin:
+            self._emit(
+                "system_message",
+                content=(
+                    "Playwright MCP skipped: 'npx' (Node.js) was not found on PATH. "
+                    "Install Node.js LTS (https://nodejs.org) or re-run install_windows.ps1 "
+                    "to enable browser clicking with Playwright MCP."
+                ),
+            )
+            return []
+
+        from mcp import ClientSession, StdioServerParameters
+        from mcp.client.stdio import stdio_client
+
+        self._emit(
+            "status",
+            state="connecting",
+            message=f"Connecting to Playwright MCP ({self.config.playwright_browser})...",
+        )
+        pw_stack = AsyncExitStack()
+        try:
+            server_params = StdioServerParameters(
+                command=npx_bin,
+                args=build_playwright_mcp_server_args(self.config),
+            )
+            read, write = await pw_stack.enter_async_context(stdio_client(server_params))
+            pw_session = await pw_stack.enter_async_context(ClientSession(read, write))
+            await pw_session.initialize()
+            listed = await pw_session.list_tools()
+            filtered = filter_mcp_tools(listed.tools, self.config.playwright_enabled_tools)
+            converted = mcp_tools_to_ollama(filtered)
+            self._playwright_stack = pw_stack
+            self._playwright_session = pw_session
+            return converted
+        except Exception as exc:
+            await pw_stack.aclose()
+            self._playwright_stack = None
+            self._playwright_session = None
+            self._emit(
+                "system_message",
+                content=(
+                    f"Playwright MCP could not start ({exc}). "
+                    "Continuing with windows-mcp + OpenEdge."
+                ),
+            )
+            return []
+
     async def disconnect(self) -> None:
+        if self._playwright_stack is not None:
+            try:
+                await self._playwright_stack.aclose()
+            except Exception:
+                pass
+        self._playwright_stack = None
+        self._playwright_session = None
         if self._exit_stack is not None:
             try:
                 await self._exit_stack.aclose()
@@ -398,7 +541,8 @@ class OllamaMCPBridge:
         self._exit_stack = None
         self._session = None
         self._ollama_tools = []
-        self._emit("status", state="disconnected", message="Disconnected from windows-mcp")
+        self._tool_routes = {}
+        self._emit("status", state="disconnected", message="Disconnected from MCP servers")
 
     def _schema_for_tool(self, tool_name: str) -> dict[str, Any] | None:
         for entry in self._ollama_tools:
@@ -648,25 +792,33 @@ class OllamaMCPBridge:
                 for call in tool_calls:
                     fn = call["function"]
                     fn_name = fn["name"]
+                    raw_fn_args = fn["arguments"]
                     tool_schema = self._schema_for_tool(fn_name)
                     fn_args = normalize_tool_arguments(
                         fn_name,
-                        fn["arguments"],
+                        raw_fn_args,
                         tool_schema,
                     )
                     self._emit("tool_call", name=fn_name, arguments=fn_args, step=step)
 
                     validation_error = validate_tool_arguments(fn_name, fn_args, tool_schema)
                     if validation_error:
-                        if not fn_args and not empty_arg_warned:
+                        if raw_fn_args and not fn_args:
+                            self._emit(
+                                "system_message",
+                                content=(
+                                    f"Raw arguments from '{self.config.model}' for {fn_name} "
+                                    f"did not match schema: {json.dumps(raw_fn_args, ensure_ascii=False)}"
+                                ),
+                            )
+                        elif not raw_fn_args and not empty_arg_warned:
                             empty_arg_warned = True
                             self._emit(
                                 "system_message",
                                 content=(
-                                    f"Note: '{self.config.model}' sent empty arguments {{}} for {fn_name}. "
-                                    "This usually means the model's Ollama tool-call template failed to format "
-                                    "arguments (common with granite4.2). Try toggling Thinking off, updating "
-                                    "Ollama, or testing qwen3 / qwen2.5 / llama3.1."
+                                    f"Note: Ollama returned raw arguments {{}} from '{self.config.model}' for {fn_name}. "
+                                    "This is an Ollama model/template tool-calling bug (common with granite4.2). "
+                                    "Please switch to qwen3:8b, qwen2.5:7b, or llama3.1:8b."
                                 ),
                             )
                         self._emit(
@@ -693,6 +845,16 @@ class OllamaMCPBridge:
                         if is_local_tool(fn_name):
                             output_text = execute_local_tool(fn_name, fn_args)
                             is_error = False
+                        elif (
+                            self._tool_routes.get(fn_name) == "playwright"
+                            and self._playwright_session is not None
+                        ):
+                            tool_result = await self._playwright_session.call_tool(
+                                fn_name,
+                                arguments=fn_args,
+                            )
+                            is_error = bool(getattr(tool_result, "isError", False))
+                            output_text = extract_mcp_result_text(tool_result)
                         else:
                             tool_result = await self._session.call_tool(
                                 fn_name,
